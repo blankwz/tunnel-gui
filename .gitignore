@@ -1,0 +1,18 @@
+# Build artifacts
+build/bin/
+frontend/dist/
+*.exe
+*.tmp
+*.log
+
+# Dependencies
+frontend/node_modules/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+.env
+.env.local

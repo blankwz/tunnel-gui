@@ -1,0 +1,15 @@
+{
+  "fixed": {
+    "file_version": "1.0.0.0"
+  },
+  "info": {
+    "0000": {
+      "ProductVersion": "1.0.0",
+      "CompanyName": "sb-tunnel-gui",
+      "FileDescription": "Minimalist Self-Hosted HTTPS Tunnel Desktop GUI",
+      "LegalCopyright": "MIT License",
+      "ProductName": "SB Tunnel GUI",
+      "Comments": "Single-file Windows GUI with embedded frp client"
+    }
+  }
+}
