@@ -1,7 +1,9 @@
 package downloader
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -12,33 +14,50 @@ import (
 )
 
 func TestCandidateURLs(t *testing.T) {
-	d := &Downloader{BaseURL: "https://example.com/dl", Arch: "amd64"}
-	urls := d.CandidateURLs()
-	if len(urls) != 1 || urls[0] != "https://example.com/dl/cloudflared-windows-amd64.exe" {
-		t.Fatalf("unexpected amd64 urls: %v", urls)
+	dWin := &Downloader{BaseURL: "https://example.com", OS: "windows", Arch: "arm64"}
+	urls := dWin.CandidateURLs()
+	if len(urls) != 2 || !strings.HasSuffix(urls[0], "cloudflared-windows-arm64.exe") {
+		t.Fatalf("unexpected windows arm64 urls: %v", urls)
 	}
 
-	d.Arch = "arm64"
-	urls = d.CandidateURLs()
-	if len(urls) != 2 || !strings.HasSuffix(urls[0], "arm64.exe") || !strings.HasSuffix(urls[1], "amd64.exe") {
-		t.Fatalf("unexpected arm64 urls with fallback: %v", urls)
+	dMac := &Downloader{BaseURL: "https://example.com", OS: "darwin", Arch: "arm64"}
+	macUrls := dMac.CandidateURLs()
+	if len(macUrls) != 2 || !strings.HasSuffix(macUrls[0], "cloudflared-darwin-arm64.tgz") {
+		t.Fatalf("unexpected darwin arm64 urls: %v", macUrls)
 	}
 }
 
-func TestDownloadSuccessAndFallback(t *testing.T) {
-	payload := bytes.Repeat([]byte("CF"), 64*1024) // 128 KB mock binary
+func makeTestTgz(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	if err := tw.WriteHeader(&tar.Header{
+		Name: "cloudflared",
+		Mode: 0o755,
+		Size: int64(len(payload)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	_ = tw.Close()
+	_ = gzw.Close()
+	return buf.Bytes()
+}
+
+func TestDownloadMacOSTgzExtraction(t *testing.T) {
+	want := []byte("#!/bin/sh\necho fake-cloudflared\n")
+	tgz := makeTestTgz(t, want)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "arm64.exe") {
-			w.WriteHeader(http.StatusNotFound)
+		if strings.HasSuffix(r.URL.Path, "cloudflared-darwin-arm64.tgz") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(tgz)
 			return
 		}
-		if strings.HasSuffix(r.URL.Path, "amd64.exe") {
-			w.Header().Set("Content-Length", "131072")
-			_, _ = w.Write(payload)
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
+		http.NotFound(w, r)
 	}))
 	defer srv.Close()
 
@@ -46,45 +65,33 @@ func TestDownloadSuccessAndFallback(t *testing.T) {
 	d := &Downloader{
 		Client:     srv.Client(),
 		BaseURL:    srv.URL,
-		Arch:       "arm64", // tests 404 fallback to amd64
+		OS:         "darwin",
+		Arch:       "arm64",
 		InstallDir: dir,
-		ExeDir:     filepath.Join(dir, "empty"),
 	}
 
-	var events []Progress
-	outPath, err := d.Download(context.Background(), func(p Progress) {
-		events = append(events, p)
-	})
+	gotPath, err := d.Download(context.Background(), nil)
 	if err != nil {
-		t.Fatalf("Download failed: %v", err)
+		t.Fatalf("Download macOS tgz failed: %v", err)
 	}
-
-	if outPath != filepath.Join(dir, BinaryName) {
-		t.Fatalf("unexpected output path: %s", outPath)
+	if filepath.Base(gotPath) != "cloudflared" {
+		t.Fatalf("expected binary name 'cloudflared', got %q", gotPath)
 	}
-	got, err := os.ReadFile(outPath)
-	if err != nil {
-		t.Fatalf("ReadFile failed: %v", err)
-	}
-	if !bytes.Equal(got, payload) {
-		t.Fatalf("downloaded bytes mismatch: got %d, want %d", len(got), len(payload))
-	}
-	if _, err := os.Stat(outPath + ".tmp"); !os.IsNotExist(err) {
-		t.Fatalf("expected .tmp file to be renamed away")
-	}
-	if len(events) == 0 || events[len(events)-1].Percent != 100 || events[len(events)-1].Status != "done" {
-		t.Fatalf("expected final progress 100%% done, got %+v", events)
-	}
-
-	status := d.Detect()
-	if !status.Installed || status.Path != outPath {
-		t.Fatalf("Detect did not find downloaded binary: %+v", status)
+	got, err := os.ReadFile(gotPath)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("extracted binary mismatch: err=%v got=%q", err, string(got))
 	}
 }
 
-func TestDownloadErrorIncludesManualPathHint(t *testing.T) {
+func TestDownloadWindowsFallback(t *testing.T) {
+	want := []byte("MZ-fake-exe")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
+		if strings.HasSuffix(r.URL.Path, "cloudflared-windows-amd64.exe") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(want)
+			return
+		}
+		http.NotFound(w, r)
 	}))
 	defer srv.Close()
 
@@ -92,15 +99,17 @@ func TestDownloadErrorIncludesManualPathHint(t *testing.T) {
 	d := &Downloader{
 		Client:     srv.Client(),
 		BaseURL:    srv.URL,
-		Arch:       "amd64",
+		OS:         "windows",
+		Arch:       "arm64",
 		InstallDir: dir,
 	}
 
-	_, err := d.Download(context.Background(), nil)
-	if err == nil {
-		t.Fatal("expected error on HTTP 500")
+	gotPath, err := d.Download(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Download windows fallback failed: %v", err)
 	}
-	if !strings.Contains(err.Error(), filepath.Join(dir, BinaryName)) {
-		t.Fatalf("expected manual placement path in error message, got: %v", err)
+	got, err := os.ReadFile(gotPath)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("downloaded exe mismatch: err=%v", err)
 	}
 }

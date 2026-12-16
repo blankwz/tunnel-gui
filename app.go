@@ -331,6 +331,11 @@ func (a *App) CheckAllLocalTargets(nodes []config.LocalNode) map[string]tunnel.L
 	return out
 }
 
+// TestPublicEndpoint tests whether a running tunnel's public URL or TCP port is reachable externally.
+func (a *App) TestPublicEndpoint(publicURL, provider, serverAddr string, remotePort int) tunnel.PublicProbeResult {
+	return tunnel.ProbePublicEndpoint(publicURL, provider, serverAddr, remotePort)
+}
+
 // ParseConnectionInput extracts VPS server, domain, token, and optional subdomain from a pasted string.
 func (a *App) ParseConnectionInput(raw string) (*tunnel.ParsedConnection, error) {
 	return tunnel.ParseConnectionInput(raw)
@@ -396,6 +401,13 @@ func (a *App) CopyText(text string) error {
 		return nil
 	}
 	return runtime.ClipboardSetText(a.ctx, text)
+}
+
+// SetAlwaysOnTop pins or unpins the desktop window above other windows (useful for following step-by-step tutorials).
+func (a *App) SetAlwaysOnTop(pinned bool) {
+	if a.ctx != nil {
+		runtime.WindowSetAlwaysOnTop(a.ctx, pinned)
+	}
 }
 
 func (a *App) copyActiveURLToClipboard() {

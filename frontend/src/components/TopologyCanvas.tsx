@@ -6,6 +6,7 @@ import {
   getProviderMeta,
   LocalNode,
   LocalTargetStatus,
+  PublicProbeResult,
   TargetScheme,
   TunnelStatus,
 } from '../types';
@@ -106,6 +107,11 @@ const IconExternal = () => (
     <line x1="10" y1="14" x2="21" y2="3" />
   </svg>
 );
+const IconPulse = () => (
+  <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+  </svg>
+);
 const IconSliders = () => (
   <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     <line x1="4" y1="21" x2="4" y2="14" />
@@ -153,6 +159,8 @@ export default function TopologyCanvas({
   const [svgSize, setSvgSize] = useState({ w: 0, h: 0 });
   const [editingLocalId, setEditingLocalId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [publicProbes, setPublicProbes] = useState<Record<string, PublicProbeResult>>({});
 
   const isRunning = status.state === 'running';
   const isStarting = status.state === 'starting';
@@ -286,6 +294,22 @@ export default function TopologyCanvas({
     await backend.copyText(url);
     setCopiedId(nodeId);
     setTimeout(() => setCopiedId((prev) => (prev === nodeId ? null : prev)), 1500);
+  };
+
+  const handleTestPublic = async (nodeId: string, url: string, remotePort: number) => {
+    if (!url || testingId === nodeId) return;
+    setTestingId(nodeId);
+    try {
+      const res = await backend.testPublicEndpoint(url, config.provider, config.serverAddr, remotePort);
+      setPublicProbes((prev) => ({ ...prev, [nodeId]: res }));
+    } catch (err) {
+      setPublicProbes((prev) => ({
+        ...prev,
+        [nodeId]: { ok: false, statusCode: 0, latencyMs: 0, summary: String(err) },
+      }));
+    } finally {
+      setTestingId((prev) => (prev === nodeId ? null : prev));
+    }
   };
 
   const getStrokeStyle = (line: LinePath) => {
@@ -739,14 +763,29 @@ export default function TopologyCanvas({
                           <span className={`w-1.5 h-1.5 rounded-full ${color.dot}`} />
                           公网在线
                         </span>
-                        {/* Hover-reveal Copy & Open icon buttons */}
+                        {/* Hover-reveal Test, Copy & Open icon buttons */}
                         <div
                           className={`flex items-center gap-1 transition-opacity duration-150 ${
-                            copiedId === node.id
+                            copiedId === node.id || testingId === node.id
                               ? 'opacity-100'
                               : 'opacity-40 group-hover:opacity-100'
                           }`}
                         >
+                          <button
+                            type="button"
+                            disabled={testingId === node.id}
+                            onClick={() =>
+                              handleTestPublic(node.id, fullUrl, ns?.remotePort || node.remotePort)
+                            }
+                            title="测试公网连通性"
+                            className={`p-1 rounded-md transition ${
+                              testingId === node.id
+                                ? 'bg-amber-500/20 text-amber-300 animate-pulse'
+                                : 'bg-slate-800 hover:bg-slate-700 text-amber-300'
+                            }`}
+                          >
+                            <IconPulse />
+                          </button>
                           <button
                             type="button"
                             onClick={() => handleCopy(node.id, fullUrl)}
@@ -777,6 +816,20 @@ export default function TopologyCanvas({
                       >
                         {fullUrl}
                       </div>
+                      {publicProbes[node.id] && (
+                        <div
+                          className={`rounded-lg px-2 py-1.5 text-[10px] border leading-relaxed ${
+                            publicProbes[node.id].ok
+                              ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300'
+                              : 'bg-rose-950/40 border-rose-500/35 text-rose-200'
+                          }`}
+                        >
+                          <div className="font-medium">{publicProbes[node.id].summary}</div>
+                          {publicProbes[node.id].advice && (
+                            <div className="text-slate-300 mt-0.5">{publicProbes[node.id].advice}</div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <div className="space-y-1.5">
@@ -820,13 +873,23 @@ export default function TopologyCanvas({
                           />
                         )}
                         {config.provider === 'cf-zt' && (
-                          <input
-                            type="text"
-                            value={node.publicHint}
-                            onChange={(e) => onUpdateNode(node.id, { publicHint: e.target.value })}
-                            placeholder="可选: 公网域名备注"
-                            className="flex-1 min-w-0 rounded-md bg-slate-950/80 border border-slate-800 focus:border-sky-400 px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-600 font-mono focus:outline-none"
-                          />
+                          <>
+                            <input
+                              type="text"
+                              value={node.publicHint}
+                              onChange={(e) => onUpdateNode(node.id, { publicHint: e.target.value })}
+                              placeholder="填已绑定的公网域名"
+                              className="flex-1 min-w-0 rounded-md bg-slate-950/80 border border-slate-800 focus:border-sky-400 px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-600 font-mono focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => backend.openUrl('https://one.dash.cloudflare.com/')}
+                              title="前往 Cloudflare 控制台添加或修改内网路由"
+                              className="shrink-0 px-1.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-[10px] text-sky-300 transition"
+                            >
+                              配路由↗
+                            </button>
+                          </>
                         )}
                         {config.provider !== 'frp-tcp' && (
                           <input

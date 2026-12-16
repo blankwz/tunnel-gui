@@ -26,6 +26,7 @@ type frpProxyBinding struct {
 	proxyName  string
 	subdomain  string
 	remotePort int
+	scheme     string
 	publicURL  string
 	ready      bool
 	failed     bool
@@ -355,12 +356,20 @@ loop:
 						b.ready = true
 						pubURL := b.publicURL
 						remotePort := b.remotePort
-						// For FRP TCP with auto-allocated remote port, parse ws.RemoteAddr if available
+						// For FRP TCP with auto-allocated remote port, parse port from ws.RemoteAddr
+						// and ALWAYS combine with ServerAddr + scheme (frps often returns ":41235" with empty host).
 						if p.providerID == config.ProviderFRPTCP && ws.RemoteAddr != "" {
 							if _, portStr, err := net.SplitHostPort(ws.RemoteAddr); err == nil {
 								if rp, perr := strconv.Atoi(portStr); perr == nil && rp > 0 {
 									remotePort = rp
-									pubURL = ws.RemoteAddr
+									p.mu.Lock()
+									host := p.activeCfg.ServerAddr
+									p.mu.Unlock()
+									prefix := ""
+									if b.scheme == config.SchemeHTTP || b.scheme == config.SchemeHTTPS {
+										prefix = b.scheme + "://"
+									}
+									pubURL = fmt.Sprintf("%s%s:%d", prefix, host, rp)
 								}
 							}
 						}
@@ -646,6 +655,7 @@ func BuildMultiFRPConfigs(cfg config.Config, nodes []config.LocalNode, isHTTPS b
 				nodeID:     node.ID,
 				proxyName:  proxyName,
 				remotePort: remotePort,
+				scheme:     node.Scheme,
 				publicURL:  pubURL,
 			})
 		}

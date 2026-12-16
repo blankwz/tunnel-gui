@@ -6,6 +6,7 @@ import {
   LocalTargetStatus,
   LogEntry,
   ParsedConnection,
+  PublicProbeResult,
   TunnelStatus,
   VPSDeployRequest,
   VPSDeployState,
@@ -28,6 +29,7 @@ interface WailsAppAPI {
   ClearLogs(): Promise<void>;
   CheckLocalTarget(host: string, port: number): Promise<LocalTargetStatus>;
   CheckAllLocalTargets(nodes: LocalNode[]): Promise<Record<string, LocalTargetStatus>>;
+  TestPublicEndpoint(publicUrl: string, provider: string, serverAddr: string, remotePort: number): Promise<PublicProbeResult>;
   ParseConnectionInput(raw: string): Promise<ParsedConnection>;
   BuildConnectionURI(cfg: AppConfig, includeSubdomain: boolean): Promise<string>;
   GenerateRandomToken(): Promise<string>;
@@ -39,6 +41,7 @@ interface WailsAppAPI {
   SelectSSHKeyFile(): Promise<string>;
   OpenURL(url: string): Promise<void>;
   CopyText(text: string): Promise<void>;
+  SetAlwaysOnTop(pinned: boolean): Promise<void>;
 }
 
 interface WailsRuntimeAPI {
@@ -237,6 +240,17 @@ export const backend = {
     return out;
   },
 
+  async testPublicEndpoint(
+    publicUrl: string,
+    provider: string,
+    serverAddr: string,
+    remotePort: number,
+  ): Promise<PublicProbeResult> {
+    const app = getApp();
+    if (app) return app.TestPublicEndpoint(publicUrl, provider, serverAddr, remotePort);
+    return { ok: true, statusCode: 200, latencyMs: 35, summary: '✓ 预览模拟公网可达 (35ms)' };
+  },
+
   async parseConnectionInput(raw: string): Promise<ParsedConnection> {
     const app = getApp();
     if (app) return app.ParseConnectionInput(raw);
@@ -324,6 +338,11 @@ export const backend = {
     if (navigator.clipboard) {
       await navigator.clipboard.writeText(text);
     }
+  },
+
+  async setAlwaysOnTop(pinned: boolean): Promise<void> {
+    const app = getApp();
+    if (app) return app.SetAlwaysOnTop(pinned);
   },
 
   onEvent<T>(eventName: string, cb: (payload: T) => void): () => void {

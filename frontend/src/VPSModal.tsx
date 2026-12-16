@@ -418,7 +418,7 @@ export default function VPSModal({
                   : 'text-slate-400 hover:text-slate-200'
               } disabled:opacity-60`}
             >
-              已有 VPS · 填入连接
+              已部署 · 填入连接
             </button>
           </div>
         </div>

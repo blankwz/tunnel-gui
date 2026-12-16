@@ -19,6 +19,7 @@ interface EngineDrawerProps {
   onChangeConfig: (next: AppConfig) => void;
   onDownloadCF: () => void;
   onOpenVPSDeploy: () => void;
+  onOpenZTTutorial: () => void;
   onClose: () => void;
 }
 
@@ -47,6 +48,7 @@ export default function EngineDrawer({
   onChangeConfig,
   onDownloadCF,
   onOpenVPSDeploy,
+  onOpenZTTutorial,
   onClose,
 }: EngineDrawerProps) {
   const [connInput, setConnInput] = useState('');
@@ -213,6 +215,23 @@ export default function EngineDrawer({
                 </div>
               ) : (
                 <div className="space-y-3">
+                  {/* Beginner Tutorial Banner */}
+                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-semibold text-amber-200">第一次用 Zero Trust？</div>
+                      <div className="text-[11px] text-slate-300 mt-0.5">
+                        支持置顶窗口，浮在浏览器上方一步步对照操作
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onOpenZTTutorial}
+                      className="shrink-0 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition"
+                    >
+                      📖 保姆级教程
+                    </button>
+                  </div>
+
                   <div>
                     <div className="flex items-center justify-between mb-1.5">
                       <label className="text-xs font-medium text-slate-200">
@@ -238,8 +257,8 @@ export default function EngineDrawer({
                       placeholder="粘贴 eyJ... Token，或直接粘贴整条 cloudflared service install eyJ... 命令（自动提取）"
                       className="w-full rounded-xl bg-slate-950 border border-slate-700/80 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none font-mono"
                     />
-                    <p className="text-[11px] text-slate-400 mt-1.5">
-                      提示：Zero Trust 模式下路由规则在 Cloudflare 控制台的 Public Hostnames 中配置；你可以在主画布右侧节点填入公网域名备注以便一键复制。
+                    <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
+                      提示：Zero Trust 模式下内网地址与端口路由在 Cloudflare 控制台管理；若更改本机端口或新增服务，需在 CF 控制台「路由」中同步修改或添加。
                     </p>
                   </div>
                 </div>
@@ -251,7 +270,7 @@ export default function EngineDrawer({
           {isFRP && (
             <div className="space-y-4">
               {/* Quick Deploy Banner */}
-              {config.provider === 'frp-https' && (
+              {config.provider === 'frp-https' ? (
                 <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3.5 flex items-center justify-between gap-3">
                   <div>
                     <div className="text-xs font-semibold text-sky-200">还没部署 VPS 服务端？</div>
@@ -266,6 +285,16 @@ export default function EngineDrawer({
                   >
                     一键部署 VPS
                   </button>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 p-3 text-[11px] text-slate-300 leading-relaxed space-y-1">
+                  <div className="text-xs font-semibold text-indigo-200">FRP · TCP 端口直连说明</div>
+                  <div>
+                    启动后右侧会生成完整公网地址 <code className="text-indigo-200">http://VPS_IP:远程端口</code>，直接复制或浏览器打开即可访问。
+                  </div>
+                  <div className="text-slate-400">
+                    注意：需确保云安全组放行对应的远程端口，且 VPS 上 <code className="text-slate-300">frps.toml</code> 的 <code className="text-slate-300">proxyBindAddr</code> 为 <code className="text-slate-300">0.0.0.0</code>（而非 127.0.0.1）。
+                  </div>
                 </div>
               )}
 

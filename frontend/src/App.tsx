@@ -17,6 +17,7 @@ import RouteListView from './components/RouteListView';
 import GuideModal from './components/GuideModal';
 import EngineDrawer from './components/EngineDrawer';
 import AdvancedDrawer from './components/AdvancedDrawer';
+import CFZeroTrustTutorialModal from './components/CFZeroTrustTutorialModal';
 import VPSModal from './VPSModal';
 
 const MAX_UI_LOGS = 500;
@@ -55,6 +56,7 @@ export default function App() {
   const [advOpen, setAdvOpen] = useState(false);
   const [advTab, setAdvTab] = useState<'settings' | 'logs'>('settings');
   const [vpsModalOpen, setVpsModalOpen] = useState(false);
+  const [ztTutorialOpen, setZtTutorialOpen] = useState(false);
 
   const probeAllNodes = useCallback((nodes: LocalNode[]) => {
     if (!nodes.length) return;
@@ -500,7 +502,27 @@ export default function App() {
           setEngineDrawerOpen(false);
           setVpsModalOpen(true);
         }}
+        onOpenZTTutorial={() => {
+          setEngineDrawerOpen(false);
+          setZtTutorialOpen(true);
+        }}
         onClose={() => setEngineDrawerOpen(false)}
+      />
+
+      {/* Pinnable Step-by-Step Cloudflare Zero Trust Tutorial */}
+      <CFZeroTrustTutorialModal
+        open={ztTutorialOpen}
+        cfToken={config.cfToken}
+        samplePort={config.nodes[0]?.port || 8787}
+        tunnelState={status.state}
+        onSaveToken={(token) => persistConfig({ ...config, cfToken: token })}
+        onConnectNow={async (token) => {
+          const next: AppConfig = { ...config, provider: 'cf-zt', cfToken: token };
+          persistConfig(next);
+          const st = await backend.startTunnel(next);
+          setStatus(st);
+        }}
+        onClose={() => setZtTutorialOpen(false)}
       />
 
       {/* Advanced Settings & Logs Drawer */}

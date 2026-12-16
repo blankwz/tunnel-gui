@@ -90,6 +90,14 @@ export interface LocalTargetStatus {
   error: string;
 }
 
+export interface PublicProbeResult {
+  ok: boolean;
+  statusCode: number;
+  latencyMs: number;
+  summary: string;
+  advice?: string;
+}
+
 export interface BinaryStatus {
   installed: boolean;
   path: string;

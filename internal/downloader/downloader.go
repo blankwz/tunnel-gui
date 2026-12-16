@@ -1,6 +1,8 @@
 package downloader
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -15,12 +17,11 @@ import (
 )
 
 const (
-	BinaryName     = "cloudflared.exe"
 	AppDirName     = "tunnel-gui"
 	ReleaseBaseURL = "https://github.com/cloudflare/cloudflared/releases/latest/download"
 )
 
-// BinaryStatus represents the current availability of cloudflared.exe.
+// BinaryStatus represents the current availability of cloudflared.
 type BinaryStatus struct {
 	Installed  bool   `json:"installed"`
 	Path       string `json:"path"`
@@ -39,16 +40,17 @@ type Progress struct {
 	Message    string  `json:"message"`
 }
 
-// Downloader handles detection and atomic downloading of cloudflared.exe.
+// Downloader handles cross-platform detection and atomic downloading of cloudflared.
 type Downloader struct {
 	Client     *http.Client
 	BaseURL    string
-	Arch       string
+	OS         string // defaults to runtime.GOOS ("darwin" | "windows" | "linux")
+	Arch       string // defaults to runtime.GOARCH
 	ExeDir     string
 	InstallDir string
 }
 
-// New creates a Downloader with default Windows-aware paths and architecture detection.
+// New creates a Downloader with platform-aware paths and architecture detection.
 func New() *Downloader {
 	exeDir := ""
 	if exe, err := os.Executable(); err == nil {
@@ -59,14 +61,37 @@ func New() *Downloader {
 			Timeout: 5 * time.Minute,
 		},
 		BaseURL:    ReleaseBaseURL,
+		OS:         runtime.GOOS,
 		Arch:       runtime.GOARCH,
 		ExeDir:     exeDir,
 		InstallDir: DefaultBinDir(),
 	}
 }
 
-// DefaultBinDir returns %LocalAppData%\zt-tunnel-gui\bin on Windows,
-// or <UserCacheDir>/zt-tunnel-gui/bin on other platforms.
+func (d *Downloader) targetOS() string {
+	if d.OS != "" {
+		return d.OS
+	}
+	return runtime.GOOS
+}
+
+func (d *Downloader) targetArch() string {
+	if d.Arch != "" {
+		return d.Arch
+	}
+	return runtime.GOARCH
+}
+
+// BinaryName returns "cloudflared.exe" on Windows and "cloudflared" on macOS/Linux.
+func (d *Downloader) BinaryName() string {
+	if d.targetOS() == "windows" {
+		return "cloudflared.exe"
+	}
+	return "cloudflared"
+}
+
+// DefaultBinDir returns %LocalAppData%\tunnel-gui\bin on Windows,
+// or <UserCacheDir>/tunnel-gui/bin on macOS/Linux.
 func DefaultBinDir() string {
 	if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
 		return filepath.Join(localAppData, AppDirName, "bin")
@@ -77,61 +102,85 @@ func DefaultBinDir() string {
 	return filepath.Join(".", "bin")
 }
 
-// TargetPath returns the default destination path where cloudflared.exe will be saved.
+// TargetPath returns the default destination path where cloudflared will be saved.
 func (d *Downloader) TargetPath() string {
 	dir := d.InstallDir
 	if dir == "" {
 		dir = DefaultBinDir()
 	}
-	return filepath.Join(dir, BinaryName)
+	return filepath.Join(dir, d.BinaryName())
 }
 
-// CandidateURLs returns ordered GitHub release URLs for the detected architecture.
-// On arm64, it tries arm64 first and falls back to amd64 (Windows 11 ARM64 runs amd64 natively).
+// CandidateURLs returns ordered Cloudflare GitHub release URLs for the detected OS and architecture.
 func (d *Downloader) CandidateURLs() []string {
 	base := strings.TrimRight(d.BaseURL, "/")
 	if base == "" {
 		base = ReleaseBaseURL
 	}
-	arch := d.Arch
-	if arch == "" {
-		arch = runtime.GOARCH
-	}
-	switch arch {
-	case "arm64":
-		return []string{
-			base + "/cloudflared-windows-arm64.exe",
-			base + "/cloudflared-windows-amd64.exe",
+	goos := d.targetOS()
+	arch := d.targetArch()
+
+	switch goos {
+	case "darwin":
+		if arch == "arm64" {
+			return []string{
+				base + "/cloudflared-darwin-arm64.tgz",
+				base + "/cloudflared-darwin-amd64.tgz",
+			}
 		}
-	case "386":
 		return []string{
-			base + "/cloudflared-windows-386.exe",
+			base + "/cloudflared-darwin-amd64.tgz",
 		}
-	default:
-		return []string{
-			base + "/cloudflared-windows-amd64.exe",
+	case "linux":
+		switch arch {
+		case "arm64":
+			return []string{base + "/cloudflared-linux-arm64"}
+		case "386":
+			return []string{base + "/cloudflared-linux-386"}
+		default:
+			return []string{base + "/cloudflared-linux-amd64"}
+		}
+	default: // windows
+		switch arch {
+		case "arm64":
+			return []string{
+				base + "/cloudflared-windows-arm64.exe",
+				base + "/cloudflared-windows-amd64.exe",
+			}
+		case "386":
+			return []string{
+				base + "/cloudflared-windows-386.exe",
+			}
+		default:
+			return []string{
+				base + "/cloudflared-windows-amd64.exe",
+			}
 		}
 	}
 }
 
-// Detect searches for an existing cloudflared binary in:
+// Detect searches for an existing native cloudflared binary in:
 // 1. Same directory as the executable
-// 2. %LocalAppData%\zt-tunnel-gui\bin\cloudflared.exe
-// 3. System PATH
+// 2. Default cache/LocalAppData bin directory
+// 3. System PATH (and common Homebrew paths on macOS)
 func (d *Downloader) Detect() BinaryStatus {
 	targetPath := d.TargetPath()
+	binName := d.BinaryName()
 	status := BinaryStatus{
 		Installed:  false,
 		TargetDir:  filepath.Dir(targetPath),
 		TargetPath: targetPath,
-		Arch:       d.Arch,
+		Arch:       d.targetArch(),
 	}
 
-	candidates := make([]string, 0, 3)
+	candidates := make([]string, 0, 5)
 	if d.ExeDir != "" {
-		candidates = append(candidates, filepath.Join(d.ExeDir, BinaryName))
+		candidates = append(candidates, filepath.Join(d.ExeDir, binName))
 	}
 	candidates = append(candidates, targetPath)
+	if d.targetOS() == "darwin" {
+		candidates = append(candidates, "/opt/homebrew/bin/cloudflared", "/usr/local/bin/cloudflared")
+	}
 
 	for _, p := range candidates {
 		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 0 {
@@ -141,7 +190,7 @@ func (d *Downloader) Detect() BinaryStatus {
 		}
 	}
 
-	if found, err := exec.LookPath("cloudflared"); err == nil && found != "" {
+	if found, err := exec.LookPath(binName); err == nil && found != "" {
 		status.Installed = true
 		status.Path = found
 		return status
@@ -150,10 +199,11 @@ func (d *Downloader) Detect() BinaryStatus {
 	return status
 }
 
-// Download fetches cloudflared.exe from Cloudflare GitHub Releases to TargetPath()
-// using a .tmp staging file and atomic rename, reporting progress via onProgress.
+// Download fetches cloudflared from Cloudflare GitHub Releases to TargetPath()
+// (automatically extracting .tgz archives on macOS) using a .tmp staging file and atomic rename.
 func (d *Downloader) Download(ctx context.Context, onProgress func(Progress)) (string, error) {
 	targetPath := d.TargetPath()
+	binName := d.BinaryName()
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return "", fmt.Errorf("创建目录失败 (%s): %w", filepath.Dir(targetPath), err)
 	}
@@ -166,10 +216,9 @@ func (d *Downloader) Download(ctx context.Context, onProgress func(Progress)) (s
 	urls := d.CandidateURLs()
 	var lastErr error
 
-	for i, url := range urls {
-		if err := d.downloadSingle(ctx, client, url, targetPath, onProgress); err != nil {
+	for i, u := range urls {
+		if err := d.downloadSingle(ctx, client, u, targetPath, onProgress); err != nil {
 			lastErr = err
-			// If a 404 occurred on arm64 and we have an amd64 fallback, continue cleanly.
 			if errors.Is(err, errNotFound) && i < len(urls)-1 {
 				continue
 			}
@@ -177,16 +226,16 @@ func (d *Downloader) Download(ctx context.Context, onProgress func(Progress)) (s
 				return "", fmt.Errorf("下载已取消: %w", ctx.Err())
 			}
 			return "", fmt.Errorf(
-				"下载 cloudflared.exe 失败: %w。若网络受限，请手动下载并放置到: %s",
-				err, targetPath,
+				"下载 %s 失败: %w。若网络受限，请手动下载并放置到: %s",
+				binName, err, targetPath,
 			)
 		}
 		return targetPath, nil
 	}
 
 	return "", fmt.Errorf(
-		"下载 cloudflared.exe 失败: %v。请手动下载并放置到: %s",
-		lastErr, targetPath,
+		"下载 %s 失败: %v。请手动下载并放置到: %s",
+		binName, lastErr, targetPath,
 	)
 }
 
@@ -218,15 +267,16 @@ func (d *Downloader) downloadSingle(
 		return fmt.Errorf("HTTP 状态异常: %s", resp.Status)
 	}
 
-	tmpPath := targetPath + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	isTgz := strings.HasSuffix(strings.ToLower(url), ".tgz")
+	dlTmp := targetPath + ".download.tmp"
+	f, err := os.OpenFile(dlTmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
 		return err
 	}
 
 	cleanupTmp := func() {
 		_ = f.Close()
-		_ = os.Remove(tmpPath)
+		_ = os.Remove(dlTmp)
 	}
 
 	total := resp.ContentLength
@@ -254,7 +304,7 @@ func (d *Downloader) downloadSingle(
 		})
 	}
 
-	emit("downloading", "正在下载 cloudflared.exe...")
+	emit("downloading", "正在下载 cloudflared...")
 
 	for {
 		n, readErr := resp.Body.Read(buf)
@@ -265,7 +315,7 @@ func (d *Downloader) downloadSingle(
 			}
 			downloaded += int64(n)
 			if time.Since(lastEmit) >= 100*time.Millisecond {
-				emit("downloading", "正在下载 cloudflared.exe...")
+				emit("downloading", "正在下载 cloudflared...")
 				lastEmit = time.Now()
 			}
 		}
@@ -283,15 +333,30 @@ func (d *Downloader) downloadSingle(
 		return err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
+		_ = os.Remove(dlTmp)
 		return err
 	}
 
+	finalTmp := dlTmp
+	if isTgz {
+		emit("downloading", "正在解压 cloudflared...")
+		extractedTmp := targetPath + ".extract.tmp"
+		if err := extractCloudflaredFromTgz(dlTmp, extractedTmp); err != nil {
+			_ = os.Remove(dlTmp)
+			_ = os.Remove(extractedTmp)
+			return fmt.Errorf("解压 macOS cloudflared.tgz 失败: %w", err)
+		}
+		_ = os.Remove(dlTmp)
+		finalTmp = extractedTmp
+	}
+
+	_ = os.Chmod(finalTmp, 0o755)
+
 	// Atomic replace (with Windows fallback if destination already exists).
-	if err := os.Rename(tmpPath, targetPath); err != nil {
+	if err := os.Rename(finalTmp, targetPath); err != nil {
 		_ = os.Remove(targetPath)
-		if err2 := os.Rename(tmpPath, targetPath); err2 != nil {
-			_ = os.Remove(tmpPath)
+		if err2 := os.Rename(finalTmp, targetPath); err2 != nil {
+			_ = os.Remove(finalTmp)
 			return err2
 		}
 	}
@@ -305,8 +370,53 @@ func (d *Downloader) downloadSingle(
 			Total:      total,
 			Percent:    100,
 			Status:     "done",
-			Message:    "cloudflared.exe 下载完成",
+			Message:    "cloudflared 下载完成",
 		})
 	}
 	return nil
+}
+
+func extractCloudflaredFromTgz(tgzPath, destPath string) error {
+	f, err := os.Open(tgzPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	gzr, err := gzip.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		base := filepath.Base(hdr.Name)
+		if base == "cloudflared" {
+			out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(out, tr); err != nil {
+				_ = out.Close()
+				return err
+			}
+			if err := out.Sync(); err != nil {
+				_ = out.Close()
+				return err
+			}
+			return out.Close()
+		}
+	}
+	return errors.New("压缩包中未找到 cloudflared 可执行文件")
 }
