@@ -215,22 +215,45 @@ func (d *Downloader) Download(ctx context.Context, onProgress func(Progress)) (s
 
 	urls := d.CandidateURLs()
 	var lastErr error
+	const maxRetriesPerURL = 3
 
 	for i, u := range urls {
-		if err := d.downloadSingle(ctx, client, u, targetPath, onProgress); err != nil {
-			lastErr = err
-			if errors.Is(err, errNotFound) && i < len(urls)-1 {
-				continue
+		var urlErr error
+		for attempt := 1; attempt <= maxRetriesPerURL; attempt++ {
+			urlErr = d.downloadSingle(ctx, client, u, targetPath, onProgress)
+			if urlErr == nil {
+				return targetPath, nil
 			}
-			if ctx.Err() != nil {
-				return "", fmt.Errorf("下载已取消: %w", ctx.Err())
+			if errors.Is(urlErr, errNotFound) || ctx.Err() != nil {
+				break
 			}
-			return "", fmt.Errorf(
-				"下载 %s 失败: %w。若网络受限，请手动下载并放置到: %s",
-				binName, err, targetPath,
-			)
+			if attempt < maxRetriesPerURL {
+				backoff := time.Duration(attempt) * time.Second
+				if onProgress != nil {
+					onProgress(Progress{
+						Status:  "downloading",
+						Message: fmt.Sprintf("下载波动，%v 后自动第 %d/%d 次重试...", backoff, attempt+1, maxRetriesPerURL),
+					})
+				}
+				select {
+				case <-ctx.Done():
+					return "", fmt.Errorf("下载已取消: %w", ctx.Err())
+				case <-time.After(backoff):
+				}
+			}
 		}
-		return targetPath, nil
+
+		lastErr = urlErr
+		if errors.Is(urlErr, errNotFound) && i < len(urls)-1 {
+			continue
+		}
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("下载已取消: %w", ctx.Err())
+		}
+		return "", fmt.Errorf(
+			"下载 %s 失败: %w。若网络受限，请手动下载并放置到: %s",
+			binName, urlErr, targetPath,
+		)
 	}
 
 	return "", fmt.Errorf(
@@ -335,6 +358,16 @@ func (d *Downloader) downloadSingle(
 	if err := f.Close(); err != nil {
 		_ = os.Remove(dlTmp)
 		return err
+	}
+
+	// Verify download completeness against Content-Length when provided by server
+	if total > 0 && downloaded != total {
+		_ = os.Remove(dlTmp)
+		return fmt.Errorf("下载文件不完整 (已下载 %d / 预期 %d 字节)", downloaded, total)
+	}
+	if downloaded == 0 {
+		_ = os.Remove(dlTmp)
+		return errors.New("下载内容为空")
 	}
 
 	finalTmp := dlTmp

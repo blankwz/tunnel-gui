@@ -19,6 +19,12 @@ import (
 	"github.com/samber/lo"
 
 	"tunnel-gui/internal/config"
+	"tunnel-gui/internal/netutil"
+)
+
+const (
+	maxFRPAutoRestarts      = 5
+	frpHealthyResetDuration = 60 * time.Second
 )
 
 type frpProxyBinding struct {
@@ -37,17 +43,20 @@ type frpProxyBinding struct {
 type FRPProvider struct {
 	providerID string // config.ProviderFRPHTTPS or config.ProviderFRPTCP
 
-	mu        sync.Mutex
-	cancel    context.CancelFunc
-	svr       *frpclient.Service
-	doneCh    chan struct{}
-	stopping  bool
-	unhookLog func()
+	mu           sync.Mutex
+	cancel       context.CancelFunc
+	svr          *frpclient.Service
+	doneCh       chan struct{}
+	stopCh       chan struct{}
+	stopping     bool
+	unhookLog    func()
+	restartCount int
 
 	activeCfg       config.Config
 	activeCB        ProviderCallbacks
 	activeBindings  map[string]*frpProxyBinding
 	activeProxyCfgs map[string]v1.ProxyConfigurer
+	runningNodes    map[string]config.LocalNode
 }
 
 // NewFRPProvider creates an FRP provider for the given mode ("frp-https" or "frp-tcp").
@@ -56,6 +65,7 @@ func NewFRPProvider(providerID string) *FRPProvider {
 		providerID:      providerID,
 		activeBindings:  make(map[string]*frpProxyBinding),
 		activeProxyCfgs: make(map[string]v1.ProxyConfigurer),
+		runningNodes:    make(map[string]config.LocalNode),
 	}
 }
 
@@ -64,6 +74,20 @@ func (p *FRPProvider) ID() string {
 }
 
 func (p *FRPProvider) Start(cfg config.Config, cb ProviderCallbacks) error {
+	p.mu.Lock()
+	if p.cancel != nil {
+		p.mu.Unlock()
+		return errors.New("FRP 隧道正在运行中")
+	}
+	p.stopping = false
+	p.restartCount = 0
+	p.stopCh = make(chan struct{})
+	p.mu.Unlock()
+
+	return p.startInternal(cfg, cb, true)
+}
+
+func (p *FRPProvider) startInternal(cfg config.Config, cb ProviderCallbacks, runPrecheck bool) error {
 	cfg.Normalize()
 	isHTTPS := p.providerID == config.ProviderFRPHTTPS
 
@@ -86,7 +110,7 @@ func (p *FRPProvider) Start(cfg config.Config, cb ProviderCallbacks) error {
 	}
 
 	// Optional precheck for all enabled local nodes
-	if cfg.PrecheckLocalPort {
+	if runPrecheck && cfg.PrecheckLocalPort {
 		for _, node := range nodes {
 			if err := ProbeLocalTarget(node.Host, node.Port, 800*time.Millisecond); err != nil {
 				hint := &ErrorHint{
@@ -129,9 +153,19 @@ func (p *FRPProvider) Start(cfg config.Config, cb ProviderCallbacks) error {
 		return fmt.Errorf("初始化内嵌 frp 客户端失败: %w", err)
 	}
 
+	tunBypassed := (commonCfg.Transport.Protocol == "tcp" || commonCfg.Transport.Protocol == "wss") &&
+		!netutil.IsLoopbackHost(commonCfg.ServerAddr) &&
+		netutil.HasActiveTUN()
+
 	p.mu.Lock()
+	if p.stopping {
+		p.mu.Unlock()
+		svr.Close()
+		return nil
+	}
 	if p.cancel != nil {
 		p.mu.Unlock()
+		svr.Close()
 		return errors.New("FRP 隧道正在运行中")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -139,19 +173,27 @@ func (p *FRPProvider) Start(cfg config.Config, cb ProviderCallbacks) error {
 	p.cancel = cancel
 	p.svr = svr
 	p.doneCh = doneCh
-	p.stopping = false
 	p.activeCfg = cfg
 	p.activeCB = cb
 	p.activeBindings = make(map[string]*frpProxyBinding, len(bindings))
 	p.activeProxyCfgs = make(map[string]v1.ProxyConfigurer, len(bindings))
+	p.runningNodes = make(map[string]config.LocalNode, len(nodes))
+	for _, n := range nodes {
+		p.runningNodes[n.ID] = n
+	}
 	for i, b := range bindings {
 		p.activeBindings[b.nodeID] = b
 		p.activeProxyCfgs[b.nodeID] = proxyCfgs[i]
 	}
+	reconnCount := p.restartCount
 
 	var lastHint *ErrorHint
 	var hintMu sync.Mutex
+	serverAddrMatch := strings.ToLower(strings.TrimSpace(commonCfg.ServerAddr))
 	p.unhookLog = registerFrpLogSink(func(line string) {
+		if !p.lineBelongsToSelf(line, serverAddrMatch) {
+			return
+		}
 		cb.EmitLog("frpc", line)
 		if h := DiagnoseFRPError(line, cfg.Protocol); h != nil {
 			hintMu.Lock()
@@ -165,18 +207,26 @@ func (p *FRPProvider) Start(cfg config.Config, cb ProviderCallbacks) error {
 	})
 	p.mu.Unlock()
 
+	if cb.UpdateTunnelMeta != nil {
+		cb.UpdateTunnelMeta(commonCfg.Transport.Protocol, tunBypassed, reconnCount)
+	}
 	cb.SetSecrets([]string{cfg.Token})
 	for _, b := range bindings {
 		cb.UpdateNode(NodeStatus{
-			NodeID:     b.nodeID,
-			State:      StateStarting,
-			Subdomain:  b.subdomain,
-			RemotePort: b.remotePort,
+			NodeID:         b.nodeID,
+			State:          StateStarting,
+			Subdomain:      b.subdomain,
+			RemotePort:     b.remotePort,
+			ReconnectCount: reconnCount,
 		})
 	}
+	bypassTag := ""
+	if tunBypassed {
+		bypassTag = ", tun-bypass=on"
+	}
 	cb.EmitLog("system", fmt.Sprintf(
-		"正在连接 VPS %s:%d (mode=%s, protocol=%s, nodes=%d, token=***)",
-		commonCfg.ServerAddr, commonCfg.ServerPort, p.providerID, cfg.Protocol, len(bindings),
+		"正在连接 VPS %s:%d (mode=%s, protocol=%s%s, nodes=%d, token=***)",
+		commonCfg.ServerAddr, commonCfg.ServerPort, p.providerID, cfg.Protocol, bypassTag, len(bindings),
 	))
 
 	runErrCh := make(chan error, 1)
@@ -184,8 +234,31 @@ func (p *FRPProvider) Start(cfg config.Config, cb ProviderCallbacks) error {
 		runErrCh <- svr.Run(ctx)
 	}()
 
-	go p.watchLifecycle(ctx, cancel, svr, doneCh, runErrCh, cb, &hintMu, &lastHint)
+	go p.watchLifecycle(ctx, cancel, svr, doneCh, runErrCh, cb, &hintMu, &lastHint, commonCfg.Transport.Protocol, tunBypassed)
 	return nil
+}
+
+// lineBelongsToSelf avoids cross-tunnel log pollution when multiple FRP tunnels run concurrently.
+func (p *FRPProvider) lineBelongsToSelf(line, serverAddrLower string) bool {
+	if activeFrpLogSinkCount() <= 1 {
+		return true
+	}
+	lower := strings.ToLower(line)
+	if serverAddrLower != "" && strings.Contains(lower, serverAddrLower) {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, b := range p.activeBindings {
+		if b.proxyName != "" && strings.Contains(line, b.proxyName) {
+			return true
+		}
+	}
+	// If line mentions another proxy name (tg-...), filter it out; otherwise keep generic frpc errors.
+	if strings.Contains(line, "[tg-") {
+		return false
+	}
+	return true
 }
 
 // StartNode starts a single LocalNode: if frpc is already running, hot-adds it via UpdateAllConfigurer;
@@ -251,6 +324,7 @@ func (p *FRPProvider) StartNode(cfg config.Config, nodeID string, cb ProviderCal
 	}
 	p.activeBindings[nodeID] = newBindings[0]
 	p.activeProxyCfgs[nodeID] = newProxies[0]
+	p.runningNodes[nodeID] = *target
 	allProxies := make([]v1.ProxyConfigurer, 0, len(p.activeProxyCfgs))
 	for _, pc := range p.activeProxyCfgs {
 		allProxies = append(allProxies, pc)
@@ -268,6 +342,7 @@ func (p *FRPProvider) StartNode(cfg config.Config, nodeID string, cb ProviderCal
 		p.mu.Lock()
 		delete(p.activeBindings, nodeID)
 		delete(p.activeProxyCfgs, nodeID)
+		delete(p.runningNodes, nodeID)
 		p.mu.Unlock()
 		cb.UpdateNode(NodeStatus{NodeID: nodeID, State: StateError, Error: err.Error()})
 		return err
@@ -289,6 +364,7 @@ func (p *FRPProvider) StopNode(nodeID string) error {
 	}
 	delete(p.activeBindings, nodeID)
 	delete(p.activeProxyCfgs, nodeID)
+	delete(p.runningNodes, nodeID)
 	remaining := len(p.activeProxyCfgs)
 	allProxies := make([]v1.ProxyConfigurer, 0, remaining)
 	for _, pc := range p.activeProxyCfgs {
@@ -310,6 +386,67 @@ func (p *FRPProvider) StopNode(nodeID string) error {
 	return nil
 }
 
+func (p *FRPProvider) scheduleReconnect(lastErr string, lastHint *ErrorHint, protocol string, tunBypassed bool) bool {
+	// Do not auto-reconnect on fatal config/auth/conflict errors
+	if lastHint != nil && (lastHint.Code == "invalid_token" || lastHint.Code == "server_vhost_disabled" || lastHint.Code == "subdomain_conflict") {
+		return false
+	}
+
+	p.mu.Lock()
+	if p.stopping || p.restartCount >= maxFRPAutoRestarts || len(p.runningNodes) == 0 {
+		p.mu.Unlock()
+		return false
+	}
+	p.restartCount++
+	attempt := p.restartCount
+	stopCh := p.stopCh
+	nextCfg := p.activeCfg
+	nodes := make([]config.LocalNode, 0, len(p.runningNodes))
+	for _, n := range p.runningNodes {
+		n.Enabled = true
+		nodes = append(nodes, n)
+	}
+	nextCfg.Nodes = nodes
+	cb := p.activeCB
+	p.mu.Unlock()
+
+	// Clear cached physical NIC before reconnecting in case Wi-Fi/TUN changed
+	netutil.ClearPreferredIfaceCache()
+
+	backoffs := []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 15 * time.Second, 20 * time.Second}
+	backoff := backoffs[len(backoffs)-1]
+	if attempt-1 < len(backoffs) {
+		backoff = backoffs[attempt-1]
+	}
+
+	cb.EmitLog("system", fmt.Sprintf("⚠ FRP 隧道连接中断（%s），%v 后自动第 %d/%d 次重连...", lastErr, backoff, attempt, maxFRPAutoRestarts))
+	if cb.UpdateTunnelMeta != nil {
+		cb.UpdateTunnelMeta(protocol, tunBypassed, attempt)
+	}
+	cb.UpdateGlobal(StateStarting, "", lastHint)
+
+	go func() {
+		select {
+		case <-stopCh:
+			return
+		case <-time.After(backoff):
+		}
+
+		p.mu.Lock()
+		if p.stopping {
+			p.mu.Unlock()
+			return
+		}
+		p.mu.Unlock()
+
+		if err := p.startInternal(nextCfg, cb, false); err != nil {
+			cb.EmitLog("system", "FRP 自动重连失败: "+err.Error())
+			cb.UpdateGlobal(StateError, err.Error(), lastHint)
+		}
+	}()
+	return true
+}
+
 func (p *FRPProvider) watchLifecycle(
 	ctx context.Context,
 	cancel context.CancelFunc,
@@ -319,6 +456,8 @@ func (p *FRPProvider) watchLifecycle(
 	cb ProviderCallbacks,
 	hintMu *sync.Mutex,
 	lastHint **ErrorHint,
+	activeProto string,
+	tunBypassed bool,
 ) {
 	exporter := svr.StatusExporter()
 	ticker := time.NewTicker(80 * time.Millisecond)
@@ -326,6 +465,8 @@ func (p *FRPProvider) watchLifecycle(
 
 	var finalErr error
 	globalMarkedRunning := false
+	var runningSince time.Time
+	resetDone := false
 
 loop:
 	for {
@@ -339,10 +480,13 @@ loop:
 			for _, b := range p.activeBindings {
 				bindings = append(bindings, b)
 			}
+			reconnCount := p.restartCount
 			p.mu.Unlock()
 
 			allReady := len(bindings) > 0
 			anyReady := false
+			failedCount := 0
+			var lastNodeErr string
 			for _, b := range bindings {
 				ws, ok := exporter.GetProxyStatus(b.proxyName)
 				if !ok || ws == nil {
@@ -354,6 +498,7 @@ loop:
 					anyReady = true
 					if !b.ready {
 						b.ready = true
+						b.failed = false
 						pubURL := b.publicURL
 						remotePort := b.remotePort
 						// For FRP TCP with auto-allocated remote port, parse port from ws.RemoteAddr
@@ -374,21 +519,25 @@ loop:
 							}
 						}
 						cb.UpdateNode(NodeStatus{
-							NodeID:     b.nodeID,
-							State:      StateRunning,
-							PublicURL:  pubURL,
-							Subdomain:  b.subdomain,
-							RemotePort: remotePort,
+							NodeID:         b.nodeID,
+							State:          StateRunning,
+							PublicURL:      pubURL,
+							Subdomain:      b.subdomain,
+							RemotePort:     remotePort,
+							ReconnectCount: reconnCount,
 						})
 						cb.EmitLog("system", fmt.Sprintf("节点已上线 → %s", pubURL))
 					}
 				case proxy.ProxyPhaseStartErr:
+					failedCount++
+					allReady = false
+					errMsg := strings.TrimSpace(ws.Err)
+					if errMsg == "" {
+						errMsg = "代理注册失败"
+					}
+					lastNodeErr = errMsg
 					if !b.failed {
 						b.failed = true
-						errMsg := strings.TrimSpace(ws.Err)
-						if errMsg == "" {
-							errMsg = "代理注册失败"
-						}
 						hint := DiagnoseFRPError(errMsg, p.activeCfg.Protocol)
 						cb.UpdateNode(NodeStatus{
 							NodeID:    b.nodeID,
@@ -396,21 +545,38 @@ loop:
 							Error:     errMsg,
 							ErrorHint: hint,
 						})
-						finalErr = errors.New(errMsg)
-						cancel()
-						select {
-						case <-runErrCh:
-						case <-time.After(2 * time.Second):
-						}
-						break loop
+						cb.EmitLog("system", fmt.Sprintf("单条线路 [%s] 注册失败: %s（不影响其他健康线路）", b.nodeID, errMsg))
 					}
 				default:
 					allReady = false
 				}
 			}
+
+			// Only tear down the whole FRP tunnel if EVERY active binding failed.
+			if len(bindings) > 0 && failedCount == len(bindings) {
+				finalErr = errors.New(lastNodeErr)
+				cancel()
+				select {
+				case <-runErrCh:
+				case <-time.After(2 * time.Second):
+				}
+				break loop
+			}
+
 			if (allReady || anyReady) && !globalMarkedRunning {
 				globalMarkedRunning = true
+				runningSince = time.Now()
 				cb.UpdateGlobal(StateRunning, "", nil)
+			}
+			// Reset reconnect counter after sustained healthy runtime (60s)
+			if globalMarkedRunning && !resetDone && reconnCount > 0 && time.Since(runningSince) >= frpHealthyResetDuration {
+				resetDone = true
+				p.mu.Lock()
+				p.restartCount = 0
+				p.mu.Unlock()
+				if cb.UpdateTunnelMeta != nil {
+					cb.UpdateTunnelMeta(activeProto, tunBypassed, 0)
+				}
 			}
 		}
 	}
@@ -427,12 +593,15 @@ loop:
 	}
 	p.cancel = nil
 	p.svr = nil
-	p.stopping = false
 	p.activeBindings = make(map[string]*frpProxyBinding)
 	p.activeProxyCfgs = make(map[string]v1.ProxyConfigurer)
 	p.mu.Unlock()
 
 	if wasStopping || (errors.Is(ctx.Err(), context.Canceled) && finalErr == nil) {
+		p.mu.Lock()
+		p.stopping = false
+		p.runningNodes = make(map[string]config.LocalNode)
+		p.mu.Unlock()
 		for _, b := range finalBindings {
 			cb.UpdateNode(NodeStatus{NodeID: b.nodeID, State: StateStopped})
 		}
@@ -449,18 +618,23 @@ loop:
 		if h == nil {
 			h = DiagnoseFRPError(errMsg, p.activeCfg.Protocol)
 		}
-		for _, b := range finalBindings {
-			if !b.failed {
-				cb.UpdateNode(NodeStatus{
-					NodeID:    b.nodeID,
-					State:     StateError,
-					Error:     errMsg,
-					ErrorHint: h,
-				})
+		if !p.scheduleReconnect(errMsg, h, activeProto, tunBypassed) {
+			p.mu.Lock()
+			p.runningNodes = make(map[string]config.LocalNode)
+			p.mu.Unlock()
+			for _, b := range finalBindings {
+				if !b.failed {
+					cb.UpdateNode(NodeStatus{
+						NodeID:    b.nodeID,
+						State:     StateError,
+						Error:     errMsg,
+						ErrorHint: h,
+					})
+				}
 			}
+			cb.UpdateGlobal(StateError, errMsg, h)
+			cb.EmitLog("system", "隧道异常退出: "+errMsg)
 		}
-		cb.UpdateGlobal(StateError, errMsg, h)
-		cb.EmitLog("system", "隧道异常退出: "+errMsg)
 	}
 
 	close(doneCh)
@@ -468,23 +642,36 @@ loop:
 
 func (p *FRPProvider) Stop() error {
 	p.mu.Lock()
+	p.stopping = true
+	if p.stopCh != nil {
+		select {
+		case <-p.stopCh:
+		default:
+			close(p.stopCh)
+		}
+	}
 	if p.cancel == nil {
+		p.runningNodes = make(map[string]config.LocalNode)
 		p.mu.Unlock()
 		return nil
 	}
-	p.stopping = true
 	cancel := p.cancel
 	svr := p.svr
 	doneCh := p.doneCh
 	p.mu.Unlock()
 
 	cancel()
+	select {
+	case <-doneCh:
+		return nil
+	case <-time.After(2 * time.Second):
+	}
 	if svr != nil {
 		svr.Close()
 	}
 	select {
 	case <-doneCh:
-	case <-time.After(3 * time.Second):
+	case <-time.After(1 * time.Second):
 	}
 	return nil
 }

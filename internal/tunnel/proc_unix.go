@@ -5,6 +5,7 @@ package tunnel
 import (
 	"os/exec"
 	"syscall"
+	"time"
 )
 
 func configureHiddenProcess(cmd *exec.Cmd) {
@@ -25,6 +26,16 @@ func (g *processGuard) Terminate() {
 	if g == nil || g.pid <= 0 {
 		return
 	}
-	// Kill the entire process group on Unix systems.
+	// Send SIGTERM first so cloudflared can gracefully unregister its edge session.
+	_ = syscall.Kill(-g.pid, syscall.SIGTERM)
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(-g.pid, 0); err != nil {
+			return // process group already exited
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// Force kill remaining processes in the group if graceful shutdown timed out.
 	_ = syscall.Kill(-g.pid, syscall.SIGKILL)
 }

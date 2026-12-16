@@ -8,7 +8,7 @@
       "CompanyName": "sb-tunnel-gui",
       "FileDescription": "Minimalist Self-Hosted HTTPS Tunnel Desktop GUI",
       "LegalCopyright": "MIT License",
-      "ProductName": "SB Tunnel GUI",
+      "ProductName": "Tunnel GUI",
       "Comments": "Single-file Windows GUI with embedded frp client"
     }
   }

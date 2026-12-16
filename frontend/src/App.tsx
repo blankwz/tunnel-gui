@@ -1,18 +1,21 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AppConfig,
   BinaryStatus,
   DEFAULT_CONFIG,
   DownloadProgress,
   ErrorHint,
+  getProviderMeta,
   LocalNode,
   LocalTargetStatus,
   LogEntry,
+  TunnelProfile,
   TunnelProvider,
   TunnelStatus,
 } from './types';
 import { backend } from './wailsBridge';
 import TopologyCanvas from './components/TopologyCanvas';
+import PortCentricView from './components/PortCentricView';
 import RouteListView from './components/RouteListView';
 import GuideModal from './components/GuideModal';
 import EngineDrawer from './components/EngineDrawer';
@@ -21,15 +24,6 @@ import CFZeroTrustTutorialModal from './components/CFZeroTrustTutorialModal';
 import VPSModal from './VPSModal';
 
 const MAX_UI_LOGS = 500;
-
-function formatDuration(startedAt: number, now: number): string {
-  if (!startedAt || now < startedAt) return '00:00:00';
-  const totalSec = Math.floor((now - startedAt) / 1000);
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':');
-}
 
 export default function App() {
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
@@ -40,6 +34,7 @@ export default function App() {
     startedAt: 0,
     error: '',
     errorHint: null,
+    tunnels: {},
     nodes: {},
   });
   const [binStatus, setBinStatus] = useState<BinaryStatus | null>(null);
@@ -52,11 +47,14 @@ export default function App() {
 
   // Modals / Drawers
   const [guideOpen, setGuideOpen] = useState(false);
-  const [engineDrawerOpen, setEngineDrawerOpen] = useState(false);
+  const [guideMode, setGuideMode] = useState<'edit' | 'add'>('edit');
+  const [guideTargetTunnelId, setGuideTargetTunnelId] = useState<string>('tun-1');
+  const [editingTunnelId, setEditingTunnelId] = useState<string | null>(null);
   const [advOpen, setAdvOpen] = useState(false);
   const [advTab, setAdvTab] = useState<'settings' | 'logs'>('settings');
   const [vpsModalOpen, setVpsModalOpen] = useState(false);
   const [ztTutorialOpen, setZtTutorialOpen] = useState(false);
+  const [ztTutorialTunnelId, setZtTutorialTunnelId] = useState<string>('tun-1');
 
   const probeAllNodes = useCallback((nodes: LocalNode[]) => {
     if (!nodes.length) return;
@@ -74,7 +72,6 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Initial load & Wails event subscriptions
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -91,8 +88,9 @@ export default function App() {
         setBinStatus(bin);
         setLogs((initialLogs ?? []).slice(-MAX_UI_LOGS));
         probeAllNodes(cfg.nodes);
-        // Open the smart guide automatically on first launch
         if (!cfg.hasGuided) {
+          setGuideMode('edit');
+          setGuideTargetTunnelId(cfg.tunnels[0]?.id || 'tun-1');
           setGuideOpen(true);
         }
       } catch (err) {
@@ -122,32 +120,93 @@ export default function App() {
     };
   }, [probeAllNodes]);
 
-  // Running timer tick
   useEffect(() => {
     if (status.state !== 'running' && status.state !== 'starting') return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [status.state]);
 
+  // Background lightweight health patrol (every 30s while running) to catch crashed local services before users hit 502
+  const nodesRef = useRef<LocalNode[]>(config.nodes);
+  nodesRef.current = config.nodes;
+  useEffect(() => {
+    if (status.state !== 'running') return;
+    const patrol = setInterval(() => {
+      probeAllNodes(nodesRef.current);
+    }, 30000);
+    return () => clearInterval(patrol);
+  }, [status.state, probeAllNodes]);
+
+  // Debounced config persistence (300ms) to avoid concurrent disk write races during rapid typing
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    };
+  }, []);
+
   const persistConfig = useCallback((next: AppConfig) => {
     setConfig(next);
-    backend.saveConfig(next).catch(() => {});
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = setTimeout(() => {
+      backend.saveConfig(next).catch(() => {});
+    }, 300);
   }, []);
+
+  const handleUpdateTunnel = (tunnelId: string, patch: Partial<TunnelProfile>) => {
+    const nextTunnels = config.tunnels.map((t) => (t.id === tunnelId ? { ...t, ...patch } : t));
+    const primary = nextTunnels[0];
+    persistConfig({
+      ...config,
+      tunnels: nextTunnels,
+      provider: primary?.provider ?? config.provider,
+      serverAddr: primary?.serverAddr ?? config.serverAddr,
+      serverPort: primary?.serverPort ?? config.serverPort,
+      baseDomain: primary?.baseDomain ?? config.baseDomain,
+      token: primary?.token ?? config.token,
+      protocol: primary?.protocol ?? config.protocol,
+      cfToken: primary?.cfToken ?? config.cfToken,
+      cfProtocol: primary?.cfProtocol ?? config.cfProtocol,
+    });
+  };
+
+  const handleRemoveTunnel = async (tunnelId: string) => {
+    if (config.tunnels.length <= 1) return;
+    const ts = status.tunnels?.[tunnelId];
+    if (ts && (ts.state === 'running' || ts.state === 'starting')) {
+      try {
+        const st = await backend.stopTunnelByID(tunnelId);
+        setStatus(st);
+      } catch {
+        // continue removal even if already stopped
+      }
+    }
+    const nextTunnels = config.tunnels.filter((t) => t.id !== tunnelId);
+    const fallbackId = nextTunnels[0].id;
+    const nextNodes = config.nodes.map((n) =>
+      n.tunnelId === tunnelId ? { ...n, tunnelId: fallbackId } : n,
+    );
+    persistConfig({ ...config, tunnels: nextTunnels, nodes: nextNodes });
+  };
 
   const handleUpdateNode = (nodeId: string, patch: Partial<LocalNode>) => {
     const nextNodes = config.nodes.map((n) => (n.id === nodeId ? { ...n, ...patch } : n));
     persistConfig({ ...config, nodes: nextNodes });
   };
 
-  const handleAddNode = () => {
+  const handleAddNode = (tunnelId?: string) => {
     const usedPorts = new Set(config.nodes.map((n) => n.port));
     const candidates = [3000, 8080, 5173, 8000, 8788, 9000];
     let nextPort = candidates.find((p) => !usedPorts.has(p));
     if (!nextPort) {
       nextPort = Math.min(65535, Math.max(...config.nodes.map((n) => n.port), 8787) + 1);
     }
+    const defaultTunnelId = tunnelId || config.tunnels[0]?.id || 'tun-1';
     const newNode: LocalNode = {
       id: `node-${Date.now().toString(36)}`,
+      tunnelId: defaultTunnelId,
       name: `服务 ${config.nodes.length + 1}`,
       host: '127.0.0.1',
       port: nextPort,
@@ -163,18 +222,137 @@ export default function App() {
     probeSingleNode(newNode);
   };
 
-  const handleRemoveNode = (nodeId: string) => {
+  const handleUpdatePortGroup = (
+    oldKey: string,
+    patch: { host: string; port: number; name: string; scheme: LocalNode['scheme'] },
+  ) => {
+    const nextNodes = config.nodes.map((n) =>
+      `${n.host}:${n.port}` === oldKey ? { ...n, ...patch } : n,
+    );
+    persistConfig({ ...config, nodes: nextNodes });
+  };
+
+  const handleRemovePortGroup = async (endpointKey: string) => {
+    const toRemove = config.nodes.filter((n) => `${n.host}:${n.port}` === endpointKey);
+    const remaining = config.nodes.filter((n) => `${n.host}:${n.port}` !== endpointKey);
+    if (remaining.length === 0) return;
+    for (const n of toRemove) {
+      const ns = status.nodes?.[n.id];
+      if (ns && (ns.state === 'running' || ns.state === 'starting')) {
+        try {
+          const st = await backend.stopNode(n.id);
+          setStatus(st);
+        } catch {
+          // ignore if already stopped
+        }
+      }
+    }
+    persistConfig({ ...config, nodes: remaining });
+  };
+
+  const handleTogglePortOnTunnel = async (
+    endpoint: { host: string; port: number; name: string; scheme: LocalNode['scheme'] },
+    tunnelId: string,
+  ) => {
+    setActionError('');
+    const tun = config.tunnels.find((t) => t.id === tunnelId);
+    if (!tun) return;
+    if (tun.provider === 'cf-zt') {
+      await handleToggleTunnelByID(tunnelId);
+      return;
+    }
+
+    const existing = config.nodes.find(
+      (n) => n.host === endpoint.host && n.port === endpoint.port && n.tunnelId === tunnelId,
+    );
+    if (existing) {
+      await handleToggleNodeTunnel(existing.id);
+      return;
+    }
+
+    // Auto-create a LocalNode binding for this port + tunnel and start it immediately!
+    const newNode: LocalNode = {
+      id: `node-${Date.now().toString(36)}`,
+      tunnelId,
+      name: endpoint.name,
+      host: endpoint.host,
+      port: endpoint.port,
+      scheme: endpoint.scheme,
+      enabled: true,
+      subdomain: '',
+      remotePort: 0,
+      pathSuffix: '',
+      publicHint: '',
+    };
+    const nextCfg: AppConfig = { ...config, nodes: [...config.nodes, newNode] };
+    persistConfig(nextCfg);
+    try {
+      const st = await backend.startNode(nextCfg, newNode.id);
+      setStatus(st);
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  const handleRemoveNode = async (nodeId: string) => {
     if (config.nodes.length <= 1) return;
+    const ns = status.nodes?.[nodeId];
+    if (ns && (ns.state === 'running' || ns.state === 'starting')) {
+      try {
+        const st = await backend.stopNode(nodeId);
+        setStatus(st);
+      } catch {
+        // ignore if already stopped
+      }
+    }
     const next = { ...config, nodes: config.nodes.filter((n) => n.id !== nodeId) };
     persistConfig(next);
   };
 
   const handleSelectFromGuide = (provider: TunnelProvider, openConfig: boolean) => {
-    const next: AppConfig = { ...config, provider, hasGuided: true };
-    persistConfig(next);
+    const meta = getProviderMeta(provider);
+    if (guideMode === 'add') {
+      const newTun: TunnelProfile = {
+        id: `tun-${Date.now().toString(36)}`,
+        name: `${meta.shortName} #${config.tunnels.length + 1}`,
+        provider,
+        serverAddr: '',
+        serverPort: 7000,
+        baseDomain: '',
+        token: '',
+        protocol: 'tcp',
+        useCompression: false,
+        cfToken: '',
+        cfProtocol: 'http2',
+        cfNoTlsVerify: false,
+        cfExtraArgs: '',
+      };
+      const next: AppConfig = {
+        ...config,
+        hasGuided: true,
+        tunnels: [...config.tunnels, newTun],
+      };
+      persistConfig(next);
+      setGuideOpen(false);
+      if (openConfig) {
+        setEditingTunnelId(newTun.id);
+      }
+      return;
+    }
+
+    const targetId = guideTargetTunnelId || config.tunnels[0]?.id || 'tun-1';
+    const nextTunnels = config.tunnels.map((t) =>
+      t.id === targetId ? { ...t, provider, name: meta.name } : t,
+    );
+    persistConfig({
+      ...config,
+      provider: nextTunnels[0]?.provider ?? provider,
+      hasGuided: true,
+      tunnels: nextTunnels,
+    });
     setGuideOpen(false);
     if (openConfig) {
-      setEngineDrawerOpen(true);
+      setEditingTunnelId(targetId);
     }
   };
 
@@ -192,7 +370,8 @@ export default function App() {
     }
   };
 
-  const handleToggleTunnel = async () => {
+  // Global Master Switch (Start All / Stop All)
+  const handleToggleAllTunnels = async () => {
     setActionError('');
     if (status.state === 'running' || status.state === 'starting') {
       try {
@@ -203,7 +382,6 @@ export default function App() {
       }
       return;
     }
-
     try {
       const st = await backend.startTunnel(config);
       setStatus(st);
@@ -212,6 +390,25 @@ export default function App() {
     }
   };
 
+  // Per-Tunnel Independent Start / Stop
+  const handleToggleTunnelByID = async (tunnelId: string) => {
+    setActionError('');
+    const ts = status.tunnels?.[tunnelId];
+    const tBusy = ts?.state === 'running' || ts?.state === 'starting';
+    try {
+      if (tBusy) {
+        const st = await backend.stopTunnelByID(tunnelId);
+        setStatus(st);
+      } else {
+        const st = await backend.startTunnelByID(config, tunnelId);
+        setStatus(st);
+      }
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  // Per-Node Independent Hot Start / Stop
   const handleToggleNodeTunnel = async (nodeId: string) => {
     setActionError('');
     const ns = status.nodes?.[nodeId];
@@ -252,6 +449,7 @@ export default function App() {
 
   const handleQuickFix = async (hint: ErrorHint) => {
     setActionError('');
+    const firstTunId = config.tunnels[0]?.id || 'tun-1';
     const restartWith = async (next: AppConfig) => {
       persistConfig(next);
       try {
@@ -268,28 +466,41 @@ export default function App() {
         await restartWith({ ...config, precheckLocalPort: false });
         break;
       case 'switch_cf_http2':
-        await restartWith({ ...config, cfProtocol: 'http2' });
+        await restartWith({
+          ...config,
+          cfProtocol: 'http2',
+          tunnels: config.tunnels.map((t) => ({ ...t, cfProtocol: 'http2' })),
+        });
         break;
       case 'switch_cf_zt':
-        persistConfig({ ...config, provider: 'cf-zt' });
-        setEngineDrawerOpen(true);
+        handleUpdateTunnel(firstTunId, { provider: 'cf-zt' });
+        setEditingTunnelId(firstTunId);
         break;
       case 'enable_no_tls_verify':
-        await restartWith({ ...config, cfNoTlsVerify: true });
+        await restartWith({
+          ...config,
+          cfNoTlsVerify: true,
+          tunnels: config.tunnels.map((t) => ({ ...t, cfNoTlsVerify: true })),
+        });
         break;
       case 'switch_tcp':
-        await restartWith({ ...config, protocol: 'tcp' });
+        await restartWith({
+          ...config,
+          protocol: 'tcp',
+          tunnels: config.tunnels.map((t) => ({ ...t, protocol: 'tcp' })),
+        });
         break;
-      case 'switch_wss':
-        // Smart guard: never suggest WSS again if already on WSS or without a baseDomain
-        if (config.protocol === 'wss' || !config.baseDomain) {
-          await restartWith({ ...config, protocol: 'tcp' });
-        } else {
-          await restartWith({ ...config, protocol: 'wss' });
-        }
+      case 'switch_wss': {
+        const nextProto = config.protocol === 'wss' || !config.baseDomain ? 'tcp' : 'wss';
+        await restartWith({
+          ...config,
+          protocol: nextProto,
+          tunnels: config.tunnels.map((t) => ({ ...t, protocol: nextProto })),
+        });
         break;
+      }
       case 'open_engine_config':
-        setEngineDrawerOpen(true);
+        setEditingTunnelId(firstTunId);
         break;
       default:
         break;
@@ -298,29 +509,62 @@ export default function App() {
 
   const activeHint = status.errorHint;
   const isBusy = status.state === 'running' || status.state === 'starting';
+  const runningTunnelsCount = Object.values(status.tunnels ?? {}).filter(
+    (t) => t.state === 'running',
+  ).length;
+
+  const editingTunnel = editingTunnelId
+    ? config.tunnels.find((t) => t.id === editingTunnelId) ?? null
+    : null;
+  const ztTunnel =
+    config.tunnels.find((t) => t.id === ztTutorialTunnelId) ?? config.tunnels[0];
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0b1120] text-slate-100 overflow-hidden">
-      {/* Top Bar — Hover-reveal clean icon toolbar */}
-      <header className="group/header shrink-0 h-11 px-5 border-b border-slate-800/70 bg-slate-950/60 flex items-center justify-between">
-        <div className="flex items-center gap-2.5">
-          <div className="w-6 h-6 rounded-md bg-gradient-to-br from-sky-400 to-emerald-400 flex items-center justify-center text-slate-950 font-bold text-[11px] shadow">
-            TG
+      {/* Top Bar — Brand + Global Master Switch + Hover-reveal Icon Toolbar */}
+      <header className="group/header shrink-0 h-11 px-5 border-b border-slate-800/70 bg-slate-950/60 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
+            <div className="w-6 h-6 rounded-md bg-gradient-to-br from-sky-400 to-emerald-400 flex items-center justify-center text-slate-950 font-bold text-[11px] shadow">
+              TG
+            </div>
+            <div className="text-xs font-semibold tracking-tight text-slate-200">
+              Tunnel GUI
+            </div>
           </div>
-          <div className="text-xs font-semibold tracking-tight text-slate-200">
-            Tunnel GUI
-          </div>
+
+          {/* Global Master Start All / Stop All Switch */}
+          <button
+            type="button"
+            onClick={handleToggleAllTunnels}
+            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition flex items-center gap-1.5 border ${
+              isBusy
+                ? 'bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/40 text-rose-300'
+                : 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
+            }`}
+          >
+            <span>{isBusy ? '■' : '▶'}</span>
+            <span>
+              {isBusy
+                ? config.tunnels.length > 1
+                  ? `全部停止 (${runningTunnelsCount}/${config.tunnels.length})`
+                  : '全部停止'
+                : config.tunnels.length > 1
+                  ? `全部启动 (${config.tunnels.length} 隧道)`
+                  : '全部启动'}
+            </span>
+          </button>
         </div>
 
-        <div className="flex items-center gap-1 opacity-25 group-hover/header:opacity-100 focus-within:opacity-100 transition-opacity duration-200">
-          {/* 1-Click View Mode Switcher: Topology vs Route List */}
+        <div className="flex items-center gap-1 opacity-30 group-hover/header:opacity-100 focus-within:opacity-100 transition-opacity duration-200">
+          {/* 3-Way View Mode Switcher: Topology Swimlanes / Port Matrix / Route List */}
           <div className="flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5 mr-1">
             <button
               type="button"
               onClick={() => persistConfig({ ...config, viewMode: 'topology' })}
-              title="节点连线拓扑视图"
+              title="按隧道泳道拓扑视图（支持拖拽关联 & 按住聚焦）"
               className={`p-1 rounded-md transition ${
-                config.viewMode !== 'list'
+                config.viewMode === 'topology'
                   ? 'bg-slate-800 text-sky-300'
                   : 'text-slate-500 hover:text-slate-300'
               }`}
@@ -331,6 +575,21 @@ export default function App() {
                 <circle cx="19" cy="12" r="2.5" />
                 <path d="M7.5 6C12 6 12 12 16.5 12" />
                 <path d="M7.5 18C12 18 12 12 16.5 12" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              onClick={() => persistConfig({ ...config, viewMode: 'port' })}
+              title="按本机端口聚合视图（单端口对应多隧道矩阵，零交叉）"
+              className={`p-1 rounded-md transition ${
+                config.viewMode === 'port'
+                  ? 'bg-slate-800 text-sky-300'
+                  : 'text-slate-500 hover:text-slate-300'
+              }`}
+            >
+              <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="3" width="18" height="8" rx="2" />
+                <rect x="3" y="13" width="18" height="8" rx="2" />
               </svg>
             </button>
             <button
@@ -356,14 +615,17 @@ export default function App() {
 
           <button
             type="button"
-            disabled={isBusy}
-            onClick={() => setGuideOpen(true)}
-            title="隧道向导"
-            className="p-1.5 rounded-lg text-slate-300 hover:text-sky-300 hover:bg-slate-800/80 transition disabled:opacity-30"
+            onClick={() => {
+              setGuideMode('add');
+              setGuideOpen(true);
+            }}
+            title="新增并行隧道（向导）"
+            className="p-1.5 rounded-lg text-slate-300 hover:text-amber-300 hover:bg-slate-800/80 transition"
           >
             <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="12" cy="12" r="10" />
-              <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
+              <line x1="12" y1="8" x2="12" y2="16" />
+              <line x1="8" y1="12" x2="16" y2="12" />
             </svg>
           </button>
           <button
@@ -372,7 +634,7 @@ export default function App() {
               setAdvTab('settings');
               setAdvOpen(true);
             }}
-            title="高级设置"
+            title="全局高级设置"
             className="p-1.5 rounded-lg text-slate-300 hover:text-sky-300 hover:bg-slate-800/80 transition"
           >
             <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -434,8 +696,57 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Visual Workspace: Topology Canvas or Compact Route List */}
-      {config.viewMode === 'list' ? (
+      {/* Proactive Local-Offline Warning Banner: tunnel is online, but local port stopped listening */}
+      {(() => {
+        const offlineRunningNodes = config.nodes.filter((n) => {
+          const ns = status.nodes?.[n.id];
+          const probe = localProbes[n.id];
+          return ns?.state === 'running' && probe && !probe.reachable;
+        });
+        if (offlineRunningNodes.length === 0) return null;
+        return (
+          <div className="px-4 pt-2 shrink-0">
+            <div className="rounded-xl border border-amber-500/40 bg-amber-950/35 px-3.5 py-2 flex items-center justify-between gap-3">
+              <div className="min-w-0 text-xs text-amber-200 truncate">
+                <span className="font-semibold">⚠ 健康巡检预警：</span>
+                <span>
+                  隧道正常在线，但本机端口{' '}
+                  {offlineRunningNodes.map((n) => `:${n.port}`).join('、')}{' '}
+                  当前未检测到监听服务（外部访问将返回 502）。
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => probeAllNodes(config.nodes)}
+                className="shrink-0 text-[11px] px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 font-medium transition"
+              >
+                立即复检
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Main Visual Workspace: Topology Swimlanes / Port Matrix / Route List */}
+      {config.viewMode === 'port' ? (
+        <PortCentricView
+          config={config}
+          status={status}
+          localProbes={localProbes}
+          binStatus={binStatus}
+          onUpdateNode={handleUpdateNode}
+          onUpdatePortGroup={handleUpdatePortGroup}
+          onAddNode={handleAddNode}
+          onRemovePortGroup={handleRemovePortGroup}
+          onProbeNode={probeSingleNode}
+          onTogglePortOnTunnel={handleTogglePortOnTunnel}
+          onOpenEngineDrawer={(tid) => setEditingTunnelId(tid)}
+          onAddTunnel={() => {
+            setGuideMode('add');
+            setGuideOpen(true);
+          }}
+        />
+      ) : config.viewMode === 'list' ? (
         <RouteListView
           config={config}
           status={status}
@@ -443,15 +754,18 @@ export default function App() {
           binStatus={binStatus}
           downloading={downloading}
           dlProgress={dlProgress}
-          durationText={formatDuration(status.startedAt, now)}
           onUpdateNode={handleUpdateNode}
           onAddNode={handleAddNode}
           onRemoveNode={handleRemoveNode}
           onProbeNode={probeSingleNode}
-          onToggleTunnel={handleToggleTunnel}
+          onToggleTunnelByID={handleToggleTunnelByID}
           onToggleNodeTunnel={handleToggleNodeTunnel}
-          onOpenEngineDrawer={() => setEngineDrawerOpen(true)}
-          onOpenGuide={() => setGuideOpen(true)}
+          onOpenEngineDrawer={(tid) => setEditingTunnelId(tid)}
+          onAddTunnel={() => {
+            setGuideMode('add');
+            setGuideOpen(true);
+          }}
+          onRemoveTunnel={handleRemoveTunnel}
           onDownloadCF={handleDownloadCF}
         />
       ) : (
@@ -462,23 +776,34 @@ export default function App() {
           binStatus={binStatus}
           downloading={downloading}
           dlProgress={dlProgress}
-          durationText={formatDuration(status.startedAt, now)}
+          now={now}
           onUpdateNode={handleUpdateNode}
           onAddNode={handleAddNode}
           onRemoveNode={handleRemoveNode}
           onProbeNode={probeSingleNode}
-          onToggleTunnel={handleToggleTunnel}
+          onToggleTunnelByID={handleToggleTunnelByID}
           onToggleNodeTunnel={handleToggleNodeTunnel}
-          onOpenEngineDrawer={() => setEngineDrawerOpen(true)}
-          onOpenGuide={() => setGuideOpen(true)}
+          onOpenEngineDrawer={(tid) => setEditingTunnelId(tid)}
+          onOpenGuideForTunnel={(tid) => {
+            setGuideMode('edit');
+            setGuideTargetTunnelId(tid);
+            setGuideOpen(true);
+          }}
+          onAddTunnel={() => {
+            setGuideMode('add');
+            setGuideOpen(true);
+          }}
+          onRemoveTunnel={handleRemoveTunnel}
           onDownloadCF={handleDownloadCF}
         />
       )}
 
-      {/* Smart Guide Modal */}
+      {/* Smart Guide Modal (Switch current tunnel OR Add a new parallel tunnel) */}
       <GuideModal
         open={guideOpen}
-        currentProvider={config.provider}
+        currentProvider={
+          config.tunnels.find((t) => t.id === guideTargetTunnelId)?.provider ?? config.provider
+        }
         onSelect={handleSelectFromGuide}
         onClose={() => {
           setGuideOpen(false);
@@ -488,44 +813,57 @@ export default function App() {
         }}
       />
 
-      {/* Engine Configuration Drawer */}
+      {/* Per-Tunnel Configuration Drawer */}
       <EngineDrawer
-        open={engineDrawerOpen}
+        open={editingTunnel !== null}
+        tunnel={editingTunnel}
         config={config}
-        isRunning={isBusy}
+        isRunning={
+          editingTunnel
+            ? status.tunnels?.[editingTunnel.id]?.state === 'running' ||
+              status.tunnels?.[editingTunnel.id]?.state === 'starting'
+            : false
+        }
         binStatus={binStatus}
         downloading={downloading}
         dlProgress={dlProgress}
-        onChangeConfig={persistConfig}
+        onUpdateTunnel={handleUpdateTunnel}
         onDownloadCF={handleDownloadCF}
         onOpenVPSDeploy={() => {
-          setEngineDrawerOpen(false);
+          setEditingTunnelId(null);
           setVpsModalOpen(true);
         }}
         onOpenZTTutorial={() => {
-          setEngineDrawerOpen(false);
+          if (editingTunnel) setZtTutorialTunnelId(editingTunnel.id);
+          setEditingTunnelId(null);
           setZtTutorialOpen(true);
         }}
-        onClose={() => setEngineDrawerOpen(false)}
+        onClose={() => setEditingTunnelId(null)}
       />
 
       {/* Pinnable Step-by-Step Cloudflare Zero Trust Tutorial */}
       <CFZeroTrustTutorialModal
         open={ztTutorialOpen}
-        cfToken={config.cfToken}
+        cfToken={ztTunnel?.cfToken ?? ''}
         samplePort={config.nodes[0]?.port || 8787}
-        tunnelState={status.state}
-        onSaveToken={(token) => persistConfig({ ...config, cfToken: token })}
+        tunnelState={ztTunnel ? status.tunnels?.[ztTunnel.id]?.state ?? 'stopped' : status.state}
+        onSaveToken={(token) => {
+          if (ztTunnel) handleUpdateTunnel(ztTunnel.id, { cfToken: token });
+        }}
         onConnectNow={async (token) => {
-          const next: AppConfig = { ...config, provider: 'cf-zt', cfToken: token };
+          if (!ztTunnel) return;
+          const nextTunnels = config.tunnels.map((t) =>
+            t.id === ztTunnel.id ? { ...t, provider: 'cf-zt' as TunnelProvider, cfToken: token } : t,
+          );
+          const next: AppConfig = { ...config, tunnels: nextTunnels };
           persistConfig(next);
-          const st = await backend.startTunnel(next);
+          const st = await backend.startTunnelByID(next, ztTunnel.id);
           setStatus(st);
         }}
         onClose={() => setZtTutorialOpen(false)}
       />
 
-      {/* Advanced Settings & Logs Drawer */}
+      {/* Global Advanced Settings & Logs Drawer */}
       <AdvancedDrawer
         open={advOpen}
         initialTab={advTab}
@@ -539,7 +877,7 @@ export default function App() {
         onClose={() => setAdvOpen(false)}
       />
 
-      {/* Reused One-Click SSH VPS Deploy Modal */}
+      {/* One-Click SSH VPS Deploy Modal */}
       <VPSModal
         open={vpsModalOpen}
         initialTab="install"
@@ -547,7 +885,25 @@ export default function App() {
         isActive={isBusy}
         onClose={() => setVpsModalOpen(false)}
         onApplyConfig={async (patch) => {
-          persistConfig({ ...config, ...patch, provider: 'frp-https', hasGuided: true });
+          const targetIdx = Math.max(
+            0,
+            config.tunnels.findIndex(
+              (t) => t.provider === 'frp-https' || t.provider === 'frp-tcp',
+            ),
+          );
+          const nextTunnels = config.tunnels.map((t, i) =>
+            i === targetIdx
+              ? {
+                  ...t,
+                  provider: 'frp-https' as TunnelProvider,
+                  serverAddr: patch.serverAddr ?? t.serverAddr,
+                  serverPort: patch.serverPort ?? t.serverPort,
+                  baseDomain: patch.baseDomain ?? t.baseDomain,
+                  token: patch.token ?? t.token,
+                }
+              : t,
+          );
+          persistConfig({ ...config, ...patch, tunnels: nextTunnels, hasGuided: true });
         }}
       />
     </div>

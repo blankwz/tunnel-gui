@@ -8,6 +8,7 @@ import {
   LocalTargetStatus,
   PublicProbeResult,
   TargetScheme,
+  TunnelProfile,
   TunnelStatus,
 } from '../types';
 import { backend } from '../wailsBridge';
@@ -19,15 +20,15 @@ interface RouteListViewProps {
   binStatus: BinaryStatus | null;
   downloading: boolean;
   dlProgress: DownloadProgress | null;
-  durationText: string;
   onUpdateNode: (nodeId: string, patch: Partial<LocalNode>) => void;
   onAddNode: () => void;
   onRemoveNode: (nodeId: string) => void;
   onProbeNode: (node: LocalNode) => void;
-  onToggleTunnel: () => void;
+  onToggleTunnelByID: (tunnelId: string) => void;
   onToggleNodeTunnel: (nodeId: string) => void;
-  onOpenEngineDrawer: () => void;
-  onOpenGuide: () => void;
+  onOpenEngineDrawer: (tunnelId: string) => void;
+  onAddTunnel: () => void;
+  onRemoveTunnel: (tunnelId: string) => void;
   onDownloadCF: () => void;
 }
 
@@ -48,6 +49,13 @@ function buildFullUrl(baseUrl: string, suffix: string): string {
     return `${cleanBase}${cleanSuffix}`;
   }
   return `${cleanBase}/${cleanSuffix}`;
+}
+
+function isTunnelReady(tun: TunnelProfile, binStatus: BinaryStatus | null): boolean {
+  if (tun.provider === 'cf-quick') return Boolean(binStatus?.installed);
+  if (tun.provider === 'cf-zt') return Boolean(binStatus?.installed && tun.cfToken.trim());
+  if (tun.provider === 'frp-https') return Boolean(tun.serverAddr && tun.baseDomain && tun.token);
+  return Boolean(tun.serverAddr && tun.token);
 }
 
 const IconPlay = () => (
@@ -97,7 +105,7 @@ const IconPulse = () => (
   </svg>
 );
 const IconSliders = () => (
-  <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+  <svg className="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     <line x1="4" y1="21" x2="4" y2="14" />
     <line x1="4" y1="10" x2="4" y2="3" />
     <line x1="12" y1="21" x2="12" y2="12" />
@@ -109,12 +117,6 @@ const IconSliders = () => (
     <line x1="17" y1="16" x2="23" y2="16" />
   </svg>
 );
-const IconCompass = () => (
-  <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <circle cx="12" cy="12" r="10" />
-    <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
-  </svg>
-);
 
 export default function RouteListView({
   config,
@@ -123,15 +125,15 @@ export default function RouteListView({
   binStatus,
   downloading,
   dlProgress,
-  durationText,
   onUpdateNode,
   onAddNode,
   onRemoveNode,
   onProbeNode,
-  onToggleTunnel,
+  onToggleTunnelByID,
   onToggleNodeTunnel,
   onOpenEngineDrawer,
-  onOpenGuide,
+  onAddTunnel,
+  onRemoveTunnel,
   onDownloadCF,
 }: RouteListViewProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -139,40 +141,9 @@ export default function RouteListView({
   const [testingId, setTestingId] = useState<string | null>(null);
   const [publicProbes, setPublicProbes] = useState<Record<string, PublicProbeResult>>({});
 
-  const isRunning = status.state === 'running';
-  const isStarting = status.state === 'starting';
-  const isBusy = isRunning || isStarting;
-  const meta = getProviderMeta(config.provider);
-  const isCF = config.provider === 'cf-quick' || config.provider === 'cf-zt';
-  const supportsPerNode = config.provider !== 'cf-zt';
-
-  const runningCount = config.nodes.filter((n) => status.nodes?.[n.id]?.state === 'running').length;
-  const enabledCount = config.nodes.filter((n) => n.enabled).length;
-
-  const engineReady = (() => {
-    if (config.provider === 'cf-quick') return Boolean(binStatus?.installed);
-    if (config.provider === 'cf-zt') return Boolean(binStatus?.installed && config.cfToken.trim());
-    if (config.provider === 'frp-https') {
-      return Boolean(config.serverAddr && config.baseDomain && config.token);
-    }
-    return Boolean(config.serverAddr && config.token);
-  })();
-
-  const engineSubtitle = (() => {
-    if (config.provider === 'cf-quick') {
-      return binStatus?.installed ? 'HTTP/2 已就绪 · 免账号' : '需下载 cloudflared 组件';
-    }
-    if (config.provider === 'cf-zt') {
-      if (!binStatus?.installed) return '需下载 cloudflared 组件';
-      return config.cfToken ? 'Token 已配置 · 固定域名' : '待填入 Zero Trust Token';
-    }
-    if (config.provider === 'frp-https') {
-      return config.baseDomain
-        ? `*.${config.baseDomain} (${config.protocol.toUpperCase()})`
-        : '待配置 VPS 与域名';
-    }
-    return config.serverAddr ? `${config.serverAddr}:${config.serverPort} (TCP)` : '待配置 VPS';
-  })();
+  const tunnels = config.tunnels.length > 0 ? config.tunnels : [];
+  const findTunnel = (id: string) => tunnels.find((t) => t.id === id) ?? tunnels[0];
+  const anyNeedsCF = tunnels.some((t) => t.provider === 'cf-quick' || t.provider === 'cf-zt');
 
   const handleCopy = async (nodeId: string, url: string) => {
     if (!url) return;
@@ -181,11 +152,16 @@ export default function RouteListView({
     setTimeout(() => setCopiedId((prev) => (prev === nodeId ? null : prev)), 1500);
   };
 
-  const handleTestPublic = async (nodeId: string, url: string, remotePort: number) => {
+  const handleTestPublic = async (
+    nodeId: string,
+    url: string,
+    tun: TunnelProfile,
+    remotePort: number,
+  ) => {
     if (!url || testingId === nodeId) return;
     setTestingId(nodeId);
     try {
-      const res = await backend.testPublicEndpoint(url, config.provider, config.serverAddr, remotePort);
+      const res = await backend.testPublicEndpoint(url, tun.provider, tun.serverAddr, remotePort);
       setPublicProbes((prev) => ({ ...prev, [nodeId]: res }));
     } catch (err) {
       setPublicProbes((prev) => ({
@@ -199,80 +175,118 @@ export default function RouteListView({
 
   return (
     <div className="flex-1 min-h-0 flex flex-col px-5 py-4 gap-3 overflow-hidden">
-      {/* Compact Engine Control Strip */}
-      <div className="group/bar shrink-0 rounded-xl border border-slate-800 bg-slate-900/90 px-3.5 py-2.5 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border shrink-0 ${meta.badgeColor}`}>
-            {meta.shortName}
-          </span>
-          <span className="text-xs text-slate-300 truncate">{engineSubtitle}</span>
-          {isRunning && (
-            <span className="text-[11px] font-mono text-emerald-400 shrink-0">{durationText}</span>
-          )}
+      {/* Multi-Tunnel Pill Strip */}
+      <div className="shrink-0 rounded-xl border border-slate-800 bg-slate-900/90 px-3 py-2 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 overflow-x-auto min-w-0 py-0.5">
+          {tunnels.map((tun) => {
+            const meta = getProviderMeta(tun.provider);
+            const ts = status.tunnels?.[tun.id];
+            const tRunning = ts?.state === 'running';
+            const tStarting = ts?.state === 'starting';
+            const tBusy = tRunning || tStarting;
+            const ready = isTunnelReady(tun, binStatus);
 
-          {/* Hover-reveal engine config & guide icons */}
-          <div className="flex items-center gap-0.5 opacity-0 group-hover/bar:opacity-100 transition-opacity shrink-0">
-            <button
-              type="button"
-              onClick={onOpenEngineDrawer}
-              title="配置隧道引擎"
-              className="p-1 rounded-md text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition"
-            >
-              <IconSliders />
-            </button>
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={onOpenGuide}
-              title="切换隧道向导"
-              className="p-1 rounded-md text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition disabled:opacity-30"
-            >
-              <IconCompass />
-            </button>
-          </div>
+            return (
+              <div
+                key={tun.id}
+                className={`group/pill shrink-0 flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg border text-xs transition ${
+                  tRunning
+                    ? 'bg-emerald-950/30 border-emerald-500/40 text-slate-100'
+                    : tStarting
+                      ? 'bg-amber-950/30 border-amber-500/40 text-slate-100'
+                      : 'bg-slate-950/70 border-slate-800 text-slate-300'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    tRunning
+                      ? 'bg-emerald-400'
+                      : tStarting
+                        ? 'bg-amber-400 animate-pulse'
+                        : 'bg-slate-600'
+                  }`}
+                />
+                <span className="font-medium max-w-[110px] truncate" title={tun.name}>
+                  {tun.name}
+                </span>
+                <span className={`text-[9px] px-1.5 py-0.2 rounded-full border ${meta.badgeColor}`}>
+                  {meta.shortName}
+                </span>
+                {tBusy && ts?.tunBypassed && (
+                  <span
+                    title="已绕过本机代理 TUN 网卡直连 VPS"
+                    className="text-[9px] px-1 py-0.2 rounded bg-sky-500/15 border border-sky-500/35 text-sky-300"
+                  >
+                    TUN直连
+                  </span>
+                )}
+                {tBusy && (ts?.reconnectCount ?? 0) > 0 && (
+                  <span
+                    title="已自动指数退避重连"
+                    className="text-[9px] px-1 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300"
+                  >
+                    重连×{ts?.reconnectCount}
+                  </span>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => onOpenEngineDrawer(tun.id)}
+                  title="配置此隧道"
+                  className="opacity-30 group-hover/pill:opacity-100 p-1 rounded text-slate-400 hover:text-sky-300 transition"
+                >
+                  <IconSliders />
+                </button>
+                {tunnels.length > 1 && !tBusy && (
+                  <button
+                    type="button"
+                    onClick={() => onRemoveTunnel(tun.id)}
+                    title="删除此隧道"
+                    className="opacity-0 group-hover/pill:opacity-100 p-0.5 rounded text-slate-500 hover:text-rose-400 transition text-[10px]"
+                  >
+                    ✕
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={!tBusy && !ready ? () => onOpenEngineDrawer(tun.id) : () => onToggleTunnelByID(tun.id)}
+                  title={tBusy ? '停止此隧道' : ready ? '启动此隧道' : '先配置此隧道'}
+                  className={`p-1 rounded-md transition ${
+                    tBusy
+                      ? 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/35'
+                      : ready
+                        ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/35'
+                        : 'bg-amber-500/20 text-amber-300'
+                  }`}
+                >
+                  {tBusy ? <IconStop /> : <IconPlay />}
+                </button>
+              </div>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={onAddTunnel}
+            className="shrink-0 px-2 py-1 rounded-lg border border-dashed border-slate-700 hover:border-amber-400/60 text-[11px] text-slate-400 hover:text-amber-300 transition"
+          >
+            + 隧道
+          </button>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {isCF && binStatus && !binStatus.installed && (
+        <div className="flex items-center gap-1.5 shrink-0">
+          {anyNeedsCF && binStatus && !binStatus.installed && (
             <button
               type="button"
               disabled={downloading}
               onClick={onDownloadCF}
-              className="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-200 text-xs font-medium transition disabled:opacity-50"
+              className="px-2 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-200 text-[11px] font-medium transition disabled:opacity-50"
             >
               {downloading
-                ? `下载中 ${dlProgress?.percent ? `${Math.round(dlProgress.percent)}%` : '...'}`
-                : '⬇ 下载 cloudflared'}
+                ? `${dlProgress?.percent ? `${Math.round(dlProgress.percent)}%` : '...'}`
+                : '⬇ CF'}
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={!isBusy && !engineReady ? onOpenEngineDrawer : onToggleTunnel}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 ${
-              isBusy
-                ? 'bg-rose-500/90 hover:bg-rose-500 text-white'
-                : !engineReady
-                  ? 'bg-amber-500/90 hover:bg-amber-400 text-slate-950'
-                  : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
-            }`}
-          >
-            {isBusy ? <IconStop /> : <IconPlay />}
-            <span>
-              {isRunning
-                ? config.nodes.length > 1
-                  ? `停止全部 (${runningCount}/${config.nodes.length})`
-                  : '停止'
-                : isStarting
-                  ? '取消'
-                  : !engineReady
-                    ? '先配置引擎'
-                    : config.nodes.length > 1
-                      ? `全部启动 (${enabledCount})`
-                      : '启动'}
-            </span>
-          </button>
-
           <button
             type="button"
             onClick={onAddNode}
@@ -288,6 +302,10 @@ export default function RouteListView({
       <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-0.5">
         {config.nodes.map((node, idx) => {
           const color = LINE_PALETTE[idx % LINE_PALETTE.length];
+          const tun = findTunnel(node.tunnelId);
+          const provider = tun?.provider ?? 'cf-quick';
+          const tunReady = tun ? isTunnelReady(tun, binStatus) : false;
+          const supportsPerNode = provider !== 'cf-zt';
           const probe = localProbes[node.id];
           const ns = status.nodes?.[node.id];
           const nodeRunning = ns?.state === 'running';
@@ -295,7 +313,7 @@ export default function RouteListView({
           const nodeBusy = nodeRunning || nodeStarting;
           const isEditing = editingId === node.id;
 
-          const rawUrl = ns?.publicUrl || (config.provider === 'cf-zt' ? node.publicHint : '');
+          const rawUrl = ns?.publicUrl || (provider === 'cf-zt' ? node.publicHint : '');
           const fullUrl = buildFullUrl(rawUrl, node.pathSuffix);
           const isCustomHost = node.host !== '127.0.0.1' && node.host !== 'localhost';
 
@@ -312,10 +330,9 @@ export default function RouteListView({
                       : 'bg-slate-900/80 border-slate-800 hover:border-slate-700'
               }`}
             >
-              {/* Single-row Route Summary */}
               <div className="px-3.5 py-2.5 flex items-center gap-3 min-w-0">
-                {/* Left: Port Hero + tiny scheme + subordinate IP */}
-                <div className="flex items-center gap-2 shrink-0 w-44 min-w-0">
+                {/* Left: Port Hero + scheme + tunnel tag */}
+                <div className="flex items-center gap-2 shrink-0 w-48 min-w-0">
                   <button
                     type="button"
                     onClick={() => onProbeNode(node)}
@@ -354,8 +371,10 @@ export default function RouteListView({
                       >
                         {node.host}
                       </span>
-                      {probe && !probe.reachable && (
-                        <span className="text-[9px] text-amber-400/80 shrink-0">未监听</span>
+                      {tunnels.length > 1 && tun && (
+                        <span className="text-[9px] px-1 rounded bg-slate-800/90 text-slate-300 truncate max-w-[78px]">
+                          {tun.name}
+                        </span>
                       )}
                     </div>
                   </div>
@@ -375,32 +394,32 @@ export default function RouteListView({
                     <span className="text-xs text-amber-300">正在建立连接并分配公网入口...</span>
                   ) : (
                     <div className="flex items-center gap-1.5 flex-1 min-w-0">
-                      {config.provider === 'frp-https' && (
+                      {provider === 'frp-https' && (
                         <input
                           type="text"
                           value={node.subdomain}
                           onChange={(e) => onUpdateNode(node.id, { subdomain: e.target.value })}
-                          placeholder={`子域(留空随机).${config.baseDomain || '域名'}`}
+                          placeholder={`子域(留空随机).${tun?.baseDomain || '域名'}`}
                           className="flex-1 min-w-0 rounded-md bg-slate-950/70 border border-slate-800 focus:border-sky-400 px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-600 font-mono focus:outline-none"
                         />
                       )}
-                      {config.provider === 'frp-tcp' && (
+                      {provider === 'frp-tcp' && (
                         <input
                           type="number"
                           value={node.remotePort || ''}
                           onChange={(e) =>
                             onUpdateNode(node.id, { remotePort: Number(e.target.value) || 0 })
                           }
-                          placeholder={`${config.serverAddr || 'VPS_IP'}:远程端口(0=自动)`}
+                          placeholder={`${tun?.serverAddr || 'VPS_IP'}:远程端口(0=自动)`}
                           className="flex-1 min-w-0 rounded-md bg-slate-950/70 border border-slate-800 focus:border-sky-400 px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-600 font-mono focus:outline-none"
                         />
                       )}
-                      {config.provider === 'cf-quick' && (
+                      {provider === 'cf-quick' && (
                         <span className="text-[11px] font-mono text-slate-500 truncate">
                           启动后自动生成 https://*.trycloudflare.com
                         </span>
                       )}
-                      {config.provider === 'cf-zt' && (
+                      {provider === 'cf-zt' && (
                         <>
                           <input
                             type="text"
@@ -419,7 +438,7 @@ export default function RouteListView({
                           </button>
                         </>
                       )}
-                      {config.provider !== 'frp-tcp' && (
+                      {provider !== 'frp-tcp' && (
                         <input
                           type="text"
                           value={node.pathSuffix}
@@ -432,7 +451,7 @@ export default function RouteListView({
                   )}
                 </div>
 
-                {/* Right: Hover-reveal icon actions + per-line Play/Stop */}
+                {/* Right: Test, Copy, Open, Edit, Delete, Per-line Play/Stop */}
                 <div className="flex items-center gap-1 shrink-0">
                   {nodeRunning && fullUrl && (
                     <div
@@ -446,7 +465,8 @@ export default function RouteListView({
                         type="button"
                         disabled={testingId === node.id}
                         onClick={() =>
-                          handleTestPublic(node.id, fullUrl, ns?.remotePort || node.remotePort)
+                          tun &&
+                          handleTestPublic(node.id, fullUrl, tun, ns?.remotePort || node.remotePort)
                         }
                         title="测试公网连通性"
                         className={`p-1.5 rounded-lg transition ${
@@ -491,7 +511,7 @@ export default function RouteListView({
                       type="button"
                       disabled={nodeBusy}
                       onClick={() => setEditingId(isEditing ? null : node.id)}
-                      title="编辑端口与地址"
+                      title="编辑端口、地址与所属隧道"
                       className={`p-1.5 rounded-lg border transition ${
                         isEditing
                           ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
@@ -517,8 +537,8 @@ export default function RouteListView({
                     <button
                       type="button"
                       onClick={() =>
-                        !nodeBusy && !engineReady
-                          ? onOpenEngineDrawer()
+                        !nodeBusy && !tunReady && tun
+                          ? onOpenEngineDrawer(tun.id)
                           : onToggleNodeTunnel(node.id)
                       }
                       title={nodeBusy ? '停止此线路' : '启动此线路'}
@@ -534,7 +554,6 @@ export default function RouteListView({
                 </div>
               </div>
 
-              {/* Live Public Endpoint Probe Result */}
               {publicProbes[node.id] && (
                 <div className="px-3.5 pb-2.5">
                   <div
@@ -546,13 +565,14 @@ export default function RouteListView({
                   >
                     <div className="font-medium">{publicProbes[node.id].summary}</div>
                     {publicProbes[node.id].advice && (
-                      <div className="text-slate-300 mt-0.5 text-[10px]">{publicProbes[node.id].advice}</div>
+                      <div className="text-slate-300 mt-0.5 text-[10px]">
+                        {publicProbes[node.id].advice}
+                      </div>
                     )}
                   </div>
                 </div>
               )}
 
-              {/* Inline Expandable Editor */}
               {isEditing && !nodeBusy && (
                 <div className="px-3.5 pb-3 pt-2.5 border-t border-slate-800/80 bg-slate-950/50 rounded-b-xl grid grid-cols-12 gap-2 items-end">
                   <div className="col-span-2">
@@ -577,18 +597,18 @@ export default function RouteListView({
                       className="w-full rounded-md bg-slate-950 border border-slate-700 px-2 py-1 text-xs text-slate-100 font-mono focus:border-sky-400 focus:outline-none"
                     />
                   </div>
-                  <div className="col-span-3">
+                  <div className="col-span-2">
                     <label className="block text-[10px] text-slate-400 mb-0.5">备注</label>
                     <input
                       type="text"
                       value={node.name}
                       onChange={(e) => onUpdateNode(node.id, { name: e.target.value })}
-                      placeholder="如 MCP / Web"
+                      placeholder="MCP"
                       className="w-full rounded-md bg-slate-950 border border-slate-700 px-2 py-1 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
                     />
                   </div>
                   <div className="col-span-2">
-                    <label className="block text-[10px] text-slate-400 mb-0.5">本地协议</label>
+                    <label className="block text-[10px] text-slate-400 mb-0.5">协议</label>
                     <select
                       value={node.scheme}
                       onChange={(e) =>
@@ -600,16 +620,19 @@ export default function RouteListView({
                       <option value="https">HTTPS</option>
                     </select>
                   </div>
-                  <div className="col-span-2 flex items-center justify-end pb-1">
-                    <label className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={node.enabled}
-                        onChange={(e) => onUpdateNode(node.id, { enabled: e.target.checked })}
-                        className="h-3.5 w-3.5 accent-emerald-500"
-                      />
-                      <span>全部启动</span>
-                    </label>
+                  <div className="col-span-3">
+                    <label className="block text-[10px] text-slate-400 mb-0.5">所属隧道</label>
+                    <select
+                      value={node.tunnelId}
+                      onChange={(e) => onUpdateNode(node.id, { tunnelId: e.target.value })}
+                      className="w-full rounded-md bg-slate-950 border border-slate-700 px-1.5 py-1 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                    >
+                      {tunnels.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
               )}

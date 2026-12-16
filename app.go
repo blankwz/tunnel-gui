@@ -4,9 +4,13 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"os/exec"
+	"path/filepath"
+	goruntime "runtime"
 	"sync"
 	"time"
 
+	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"tunnel-gui/internal/config"
@@ -47,11 +51,12 @@ type App struct {
 	deployer   *vps.Deployer
 	tray       *system.Tray
 
-	mu          sync.Mutex
-	cfg         config.Config
-	quitting    bool
-	downloading bool
-	cancelDL    context.CancelFunc
+	mu            sync.Mutex
+	cfg           config.Config
+	quitting      bool
+	trayHintShown bool
+	downloading   bool
+	cancelDL      context.CancelFunc
 }
 
 // NewApp constructs the unified application backend.
@@ -70,15 +75,29 @@ func NewApp() *App {
 		manager:    tunnel.NewManager(nil),
 		cfg:        cfg,
 	}
+	if store != nil && store.Path() != "" {
+		app.manager.SetLogFile(filepath.Join(filepath.Dir(store.Path()), "tunnel-gui.log"))
+	}
 	app.deployer = vps.NewDeployer(installVPSScript, nil, func(serverAddr string, frpPort int, baseDomain, token string) {
 		app.mu.Lock()
 		next := app.cfg
-		next.ServerAddr = serverAddr
-		next.ServerPort = frpPort
-		next.BaseDomain = baseDomain
-		next.Token = token
-		if baseDomain != "" {
-			next.Provider = config.ProviderFRPHTTPS
+		next.Normalize()
+		// Apply deployed VPS credentials to the first FRP tunnel (or Tunnels[0])
+		targetIdx := 0
+		for i, t := range next.Tunnels {
+			if t.Provider == config.ProviderFRPHTTPS || t.Provider == config.ProviderFRPTCP {
+				targetIdx = i
+				break
+			}
+		}
+		if len(next.Tunnels) > targetIdx {
+			next.Tunnels[targetIdx].ServerAddr = serverAddr
+			next.Tunnels[targetIdx].ServerPort = frpPort
+			next.Tunnels[targetIdx].BaseDomain = baseDomain
+			next.Tunnels[targetIdx].Token = token
+			if baseDomain != "" {
+				next.Tunnels[targetIdx].Provider = config.ProviderFRPHTTPS
+			}
 		}
 		app.mu.Unlock()
 
@@ -98,7 +117,8 @@ func (a *App) startup(ctx context.Context) {
 	system.ApplyWindowIconFromICO(appIconICO)
 
 	a.tray = system.NewTray(system.TrayCallbacks{
-		IconData: appIconICO,
+		IconData:    appIconICO,
+		PNGIconData: appIconPNG,
 		OnShow: func() {
 			if a.ctx != nil {
 				runtime.WindowShow(a.ctx)
@@ -124,14 +144,29 @@ func (a *App) domReady(ctx context.Context) {
 	}()
 }
 
+func (a *App) onSecondInstanceLaunch(_ options.SecondInstanceData) {
+	if a.ctx != nil {
+		runtime.WindowUnminimise(a.ctx)
+		runtime.WindowShow(a.ctx)
+	}
+}
+
 func (a *App) beforeClose(ctx context.Context) (prevent bool) {
 	a.mu.Lock()
 	quitting := a.quitting
 	minToTray := a.cfg.MinimizeToTray
+	showHint := false
+	if !quitting && minToTray && !a.trayHintShown {
+		a.trayHintShown = true
+		showHint = true
+	}
 	a.mu.Unlock()
 
 	if !quitting && minToTray {
 		runtime.WindowHide(ctx)
+		if showHint && a.tray != nil {
+			a.tray.Notify("Tunnel GUI 已最小化到托盘", "隧道仍在后台运行，点击托盘图标可恢复窗口或彻底退出")
+		}
 		return true
 	}
 	return false
@@ -238,7 +273,7 @@ func (a *App) DownloadCloudflared() (downloader.BinaryStatus, error) {
 	return a.downloader.Detect(), nil
 }
 
-// StartTunnel persists config and launches the selected tunnel Provider.
+// StartTunnel persists config and launches ALL enabled tunnels concurrently.
 func (a *App) StartTunnel(cfg config.Config) (tunnel.StatusSnapshot, error) {
 	saved, err := a.SaveConfig(cfg)
 	if err != nil {
@@ -246,12 +281,18 @@ func (a *App) StartTunnel(cfg config.Config) (tunnel.StatusSnapshot, error) {
 	}
 
 	cfBinPath := ""
-	if saved.Provider == config.ProviderCFQuick || saved.Provider == config.ProviderCFZeroTrust {
-		bin := a.downloader.Detect()
-		if !bin.Installed {
-			return a.manager.Status(), fmt.Errorf("未检测到 cloudflared，请先点击中间「隧道节点」一键下载")
+	needsCF := false
+	for _, t := range saved.Tunnels {
+		if t.Provider == config.ProviderCFQuick || t.Provider == config.ProviderCFZeroTrust {
+			needsCF = true
+			break
 		}
-		cfBinPath = bin.Path
+	}
+	if needsCF {
+		bin := a.downloader.Detect()
+		if bin.Installed {
+			cfBinPath = bin.Path
+		}
 	}
 
 	if err := a.manager.Start(saved, cfBinPath); err != nil {
@@ -260,25 +301,58 @@ func (a *App) StartTunnel(cfg config.Config) (tunnel.StatusSnapshot, error) {
 	return a.manager.Status(), nil
 }
 
-// StopTunnel stops the active tunnel cleanly.
+// StopTunnel stops ALL running tunnels cleanly.
 func (a *App) StopTunnel() (tunnel.StatusSnapshot, error) {
 	err := a.manager.Stop()
 	return a.manager.Status(), err
 }
 
-// StartNode starts a single LocalNode independently (hot-adding if the provider is already running).
+// StartTunnelByID starts a single TunnelProfile independently.
+func (a *App) StartTunnelByID(cfg config.Config, tunnelID string) (tunnel.StatusSnapshot, error) {
+	saved, err := a.SaveConfig(cfg)
+	if err != nil {
+		return a.manager.Status(), err
+	}
+	cfBinPath := ""
+	if prof, ok := saved.FindTunnel(tunnelID); ok &&
+		(prof.Provider == config.ProviderCFQuick || prof.Provider == config.ProviderCFZeroTrust) {
+		bin := a.downloader.Detect()
+		if !bin.Installed {
+			return a.manager.Status(), fmt.Errorf("未检测到 cloudflared，请先点击该隧道卡片一键下载")
+		}
+		cfBinPath = bin.Path
+	}
+	if err := a.manager.StartTunnelByID(saved, tunnelID, cfBinPath); err != nil {
+		return a.manager.Status(), err
+	}
+	return a.manager.Status(), nil
+}
+
+// StopTunnelByID stops a single TunnelProfile independently without affecting other tunnels.
+func (a *App) StopTunnelByID(tunnelID string) (tunnel.StatusSnapshot, error) {
+	err := a.manager.StopTunnelByID(tunnelID)
+	return a.manager.Status(), err
+}
+
+// StartNode starts a single LocalNode independently on its assigned tunnel.
 func (a *App) StartNode(cfg config.Config, nodeID string) (tunnel.StatusSnapshot, error) {
 	saved, err := a.SaveConfig(cfg)
 	if err != nil {
 		return a.manager.Status(), err
 	}
 	cfBinPath := ""
-	if saved.Provider == config.ProviderCFQuick || saved.Provider == config.ProviderCFZeroTrust {
-		bin := a.downloader.Detect()
-		if !bin.Installed {
-			return a.manager.Status(), fmt.Errorf("未检测到 cloudflared，请先点击中间「隧道节点」一键下载")
+	for _, n := range saved.Nodes {
+		if n.ID == nodeID {
+			if prof, ok := saved.FindTunnel(n.TunnelID); ok &&
+				(prof.Provider == config.ProviderCFQuick || prof.Provider == config.ProviderCFZeroTrust) {
+				bin := a.downloader.Detect()
+				if !bin.Installed {
+					return a.manager.Status(), fmt.Errorf("未检测到 cloudflared，请先点击隧道节点一键下载")
+				}
+				cfBinPath = bin.Path
+			}
+			break
 		}
-		cfBinPath = bin.Path
 	}
 	if err := a.manager.StartNode(saved, nodeID, cfBinPath); err != nil {
 		return a.manager.Status(), err
@@ -305,6 +379,28 @@ func (a *App) GetLogs() []tunnel.LogEntry {
 // ClearLogs clears the backend log buffer.
 func (a *App) ClearLogs() {
 	a.manager.ClearLogs()
+}
+
+// GetLogFilePath returns the persistent rotating log file path on disk.
+func (a *App) GetLogFilePath() string {
+	return a.manager.LogFilePath()
+}
+
+// OpenLogDir opens the directory containing tunnel-gui.log in the OS file manager.
+func (a *App) OpenLogDir() error {
+	logPath := a.manager.LogFilePath()
+	if logPath == "" {
+		return nil
+	}
+	dir := filepath.Dir(logPath)
+	switch goruntime.GOOS {
+	case "darwin":
+		return exec.Command("open", dir).Start()
+	case "windows":
+		return exec.Command("explorer", dir).Start()
+	default:
+		return exec.Command("xdg-open", dir).Start()
+	}
 }
 
 // CheckLocalTarget probes a single local host:port.

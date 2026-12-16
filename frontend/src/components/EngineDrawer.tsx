@@ -2,8 +2,11 @@ import React, { useState } from 'react';
 import {
   AppConfig,
   BinaryStatus,
+  CFProtocol,
   DownloadProgress,
+  FRPProtocol,
   PROVIDER_LIST,
+  TunnelProfile,
   TunnelProvider,
   VPSHealthResult,
 } from '../types';
@@ -11,12 +14,13 @@ import { backend } from '../wailsBridge';
 
 interface EngineDrawerProps {
   open: boolean;
+  tunnel: TunnelProfile | null;
   config: AppConfig;
   isRunning: boolean;
   binStatus: BinaryStatus | null;
   downloading: boolean;
   dlProgress: DownloadProgress | null;
-  onChangeConfig: (next: AppConfig) => void;
+  onUpdateTunnel: (tunnelId: string, patch: Partial<TunnelProfile>) => void;
   onDownloadCF: () => void;
   onOpenVPSDeploy: () => void;
   onOpenZTTutorial: () => void;
@@ -40,12 +44,13 @@ function extractCFToken(raw: string): string {
 
 export default function EngineDrawer({
   open,
+  tunnel,
   config,
   isRunning,
   binStatus,
   downloading,
   dlProgress,
-  onChangeConfig,
+  onUpdateTunnel,
   onDownloadCF,
   onOpenVPSDeploy,
   onOpenZTTutorial,
@@ -56,14 +61,15 @@ export default function EngineDrawer({
   const [testingVPS, setTestingVPS] = useState(false);
   const [vpsHealth, setVpsHealth] = useState<VPSHealthResult | null>(null);
 
-  if (!open) return null;
+  if (!open || !tunnel) return null;
 
-  const isCF = config.provider === 'cf-quick' || config.provider === 'cf-zt';
-  const isFRP = config.provider === 'frp-https' || config.provider === 'frp-tcp';
+  const isCF = tunnel.provider === 'cf-quick' || tunnel.provider === 'cf-zt';
+  const isFRP = tunnel.provider === 'frp-https' || tunnel.provider === 'frp-tcp';
+  const frpProtos: FRPProtocol[] = tunnel.provider === 'frp-tcp' ? ['tcp', 'quic'] : ['tcp', 'wss', 'quic'];
 
   const handleSwitchProvider = (provider: TunnelProvider) => {
     if (isRunning) return;
-    onChangeConfig({ ...config, provider, hasGuided: true });
+    onUpdateTunnel(tunnel.id, { provider });
     setVpsHealth(null);
     setConnMsg('');
   };
@@ -72,15 +78,13 @@ export default function EngineDrawer({
     if (!connInput.trim()) return;
     try {
       const parsed = await backend.parseConnectionInput(connInput);
-      const next: AppConfig = {
-        ...config,
-        serverAddr: parsed.serverAddr || config.serverAddr,
-        serverPort: parsed.serverPort || config.serverPort || 7000,
-        baseDomain: parsed.baseDomain || config.baseDomain,
-        token: parsed.token || config.token,
-        protocol: (parsed.protocol as AppConfig['protocol']) || config.protocol,
-      };
-      onChangeConfig(next);
+      onUpdateTunnel(tunnel.id, {
+        serverAddr: parsed.serverAddr || tunnel.serverAddr,
+        serverPort: parsed.serverPort || tunnel.serverPort || 7000,
+        baseDomain: parsed.baseDomain || tunnel.baseDomain,
+        token: parsed.token || tunnel.token,
+        protocol: (parsed.protocol as FRPProtocol) || tunnel.protocol,
+      });
       setConnInput('');
       setConnMsg('已自动解析并填充 VPS 连接参数！');
     } catch (err) {
@@ -92,7 +96,16 @@ export default function EngineDrawer({
     setTestingVPS(true);
     setVpsHealth(null);
     try {
-      const res = await backend.testVPSConnection(config);
+      const testCfg: AppConfig = {
+        ...config,
+        serverAddr: tunnel.serverAddr,
+        serverPort: tunnel.serverPort,
+        baseDomain: tunnel.baseDomain,
+        token: tunnel.token,
+        protocol: tunnel.protocol,
+        tunnels: [tunnel],
+      };
+      const res = await backend.testVPSConnection(testCfg);
       setVpsHealth(res);
     } catch (err) {
       setVpsHealth({
@@ -117,12 +130,11 @@ export default function EngineDrawer({
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-md h-full bg-slate-900 border-l border-slate-800 shadow-2xl flex flex-col"
       >
-        {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
           <div>
-            <h3 className="text-sm font-semibold text-slate-100">配置隧道节点（一次配好）</h3>
+            <h3 className="text-sm font-semibold text-slate-100">配置隧道节点</h3>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              切换穿透引擎或填写最少必要凭证，其余参数已设最优默认值
+              支持多隧道并行运行，每个隧道独立保存名称、引擎与凭证
             </p>
           </div>
           <button
@@ -133,22 +145,34 @@ export default function EngineDrawer({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {/* Tunnel Name */}
+          <div>
+            <label className="block text-[11px] font-medium text-slate-400 mb-1">隧道名称</label>
+            <input
+              type="text"
+              value={tunnel.name}
+              onChange={(e) => onUpdateTunnel(tunnel.id, { name: e.target.value })}
+              placeholder="例如：香港 VPS / 公司内网 / CF 临时"
+              className="w-full rounded-lg bg-slate-950 border border-slate-700/80 px-3 py-1.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+            />
+          </div>
+
           {/* Engine Direct Switcher */}
           <div>
-            <label className="block text-[11px] font-medium text-slate-400 mb-2">
-              选择隧道引擎 {isRunning && <span className="text-amber-400">（运行中请先停止）</span>}
+            <label className="block text-[11px] font-medium text-slate-400 mb-1.5">
+              隧道引擎 {isRunning && <span className="text-amber-400">（运行中请先停止此隧道）</span>}
             </label>
             <div className="grid grid-cols-2 gap-2">
               {PROVIDER_LIST.map((p) => {
-                const active = config.provider === p.id;
+                const active = tunnel.provider === p.id;
                 return (
                   <button
                     key={p.id}
                     type="button"
                     disabled={isRunning}
                     onClick={() => handleSwitchProvider(p.id)}
-                    className={`rounded-xl px-3 py-2.5 text-left border transition ${
+                    className={`rounded-xl px-3 py-2 text-left border transition ${
                       active
                         ? 'bg-sky-500/15 border-sky-400/70 text-slate-100'
                         : 'bg-slate-950/50 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
@@ -162,22 +186,59 @@ export default function EngineDrawer({
             </div>
           </div>
 
+          {/* Per-tunnel Transport Protocol */}
+          <div>
+            <label className="block text-[11px] font-medium text-slate-400 mb-1.5">传输协议</label>
+            {isCF ? (
+              <div className="grid grid-cols-3 gap-2">
+                {(['http2', 'auto', 'quic'] as CFProtocol[]).map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => onUpdateTunnel(tunnel.id, { cfProtocol: p })}
+                    className={`py-1.5 rounded-lg border text-xs uppercase transition ${
+                      tunnel.cfProtocol === p
+                        ? 'bg-sky-500/20 border-sky-400/60 text-sky-200 font-medium'
+                        : 'bg-slate-950/60 border-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {p === 'http2' ? 'HTTP/2 (推荐)' : p}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className={`grid gap-2 ${frpProtos.length === 2 ? 'grid-cols-2' : 'grid-cols-3'}`}>
+                {frpProtos.map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => onUpdateTunnel(tunnel.id, { protocol: p })}
+                    className={`py-1.5 rounded-lg border text-xs uppercase transition ${
+                      tunnel.protocol === p
+                        ? 'bg-sky-500/20 border-sky-400/60 text-sky-200 font-medium'
+                        : 'bg-slate-950/60 border-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {p === 'tcp' ? 'TCP (推荐)' : p === 'wss' ? 'WSS (443)' : 'QUIC (UDP)'}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* Cloudflare Section */}
           {isCF && (
-            <div className="space-y-4">
-              {/* cloudflared binary status */}
-              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+            <div className="space-y-3.5">
+              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
                 <div className="flex items-center justify-between">
                   <div>
                     <div className="text-xs font-medium text-slate-200">cloudflared 核心组件</div>
                     <div className="text-[11px] text-slate-400 mt-0.5">
-                      {binStatus?.installed
-                        ? `已就绪 · ${binStatus.version || binStatus.source}`
-                        : '未检测到本地组件，点击右侧一键下载'}
+                      {binStatus?.installed ? `已就绪 · ${binStatus.path}` : '未检测到组件，点击一键下载'}
                     </div>
                   </div>
                   {binStatus?.installed ? (
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
                       已安装
                     </span>
                   ) : (
@@ -185,7 +246,7 @@ export default function EngineDrawer({
                       type="button"
                       disabled={downloading}
                       onClick={onDownloadCF}
-                      className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold disabled:opacity-50"
+                      className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold disabled:opacity-50 shrink-0"
                     >
                       {downloading ? '下载中...' : '一键下载'}
                     </button>
@@ -193,7 +254,7 @@ export default function EngineDrawer({
                 </div>
 
                 {downloading && dlProgress && (
-                  <div className="mt-2.5">
+                  <div className="mt-2">
                     <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
                       <div
                         className="h-full bg-sky-400 transition-all"
@@ -205,17 +266,16 @@ export default function EngineDrawer({
                 )}
               </div>
 
-              {config.provider === 'cf-quick' ? (
-                <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3.5 text-xs text-emerald-200/90 leading-relaxed">
+              {tunnel.provider === 'cf-quick' ? (
+                <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3 text-xs text-emerald-200/90 leading-relaxed">
                   <strong>零配置模式已就绪！</strong>
                   <p className="text-slate-300 mt-1 text-[11px]">
-                    无需账号与域名。回到主画布添加任意本机端口后，点击中间「一键启动」，每个端口都会自动生成独立的{' '}
+                    绑定到此隧道的每个本机端口都会自动生成独立的{' '}
                     <code className="text-emerald-300">https://*.trycloudflare.com</code> 地址。
                   </p>
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {/* Beginner Tutorial Banner */}
                   <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 flex items-center justify-between gap-3">
                     <div>
                       <div className="text-xs font-semibold text-amber-200">第一次用 Zero Trust？</div>
@@ -247,18 +307,15 @@ export default function EngineDrawer({
                     </div>
                     <textarea
                       rows={3}
-                      value={config.cfToken}
+                      value={tunnel.cfToken}
                       onChange={(e) =>
-                        onChangeConfig({
-                          ...config,
-                          cfToken: extractCFToken(e.target.value),
-                        })
+                        onUpdateTunnel(tunnel.id, { cfToken: extractCFToken(e.target.value) })
                       }
-                      placeholder="粘贴 eyJ... Token，或直接粘贴整条 cloudflared service install eyJ... 命令（自动提取）"
+                      placeholder="粘贴 eyJ... Token，或整条 cloudflared service install 命令"
                       className="w-full rounded-xl bg-slate-950 border border-slate-700/80 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none font-mono"
                     />
                     <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
-                      提示：Zero Trust 模式下内网地址与端口路由在 Cloudflare 控制台管理；若更改本机端口或新增服务，需在 CF 控制台「路由」中同步修改或添加。
+                      提示：Zero Trust 的内网路由在 CF 控制台管理；若更改本机端口或新增服务，需在 CF 控制台「路由」中同步修改或添加。
                     </p>
                   </div>
                 </div>
@@ -268,10 +325,9 @@ export default function EngineDrawer({
 
           {/* FRP Section */}
           {isFRP && (
-            <div className="space-y-4">
-              {/* Quick Deploy Banner */}
-              {config.provider === 'frp-https' ? (
-                <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3.5 flex items-center justify-between gap-3">
+            <div className="space-y-3.5">
+              {tunnel.provider === 'frp-https' ? (
+                <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 flex items-center justify-between gap-3">
                   <div>
                     <div className="text-xs font-semibold text-sky-200">还没部署 VPS 服务端？</div>
                     <div className="text-[11px] text-slate-300 mt-0.5">
@@ -290,15 +346,11 @@ export default function EngineDrawer({
                 <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 p-3 text-[11px] text-slate-300 leading-relaxed space-y-1">
                   <div className="text-xs font-semibold text-indigo-200">FRP · TCP 端口直连说明</div>
                   <div>
-                    启动后右侧会生成完整公网地址 <code className="text-indigo-200">http://VPS_IP:远程端口</code>，直接复制或浏览器打开即可访问。
-                  </div>
-                  <div className="text-slate-400">
-                    注意：需确保云安全组放行对应的远程端口，且 VPS 上 <code className="text-slate-300">frps.toml</code> 的 <code className="text-slate-300">proxyBindAddr</code> 为 <code className="text-slate-300">0.0.0.0</code>（而非 127.0.0.1）。
+                    启动后生成完整地址 <code className="text-indigo-200">http://VPS_IP:远程端口</code>，可点地址旁「⚡」一键测试公网策略是否放通。
                   </div>
                 </div>
               )}
 
-              {/* Quick Connection URI Paste */}
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1.5">
                   快速导入（粘贴 <code className="text-sky-300">sb-tunnel://...</code> 连接串）
@@ -322,16 +374,15 @@ export default function EngineDrawer({
                 {connMsg && <div className="text-[11px] text-emerald-300 mt-1">{connMsg}</div>}
               </div>
 
-              {/* Manual VPS Fields */}
               <div className="space-y-3 pt-1 border-t border-slate-800/80">
                 <div className="grid grid-cols-3 gap-2.5">
                   <div className="col-span-2">
                     <label className="block text-[11px] text-slate-400 mb-1">VPS 地址 (IP 或域名)</label>
                     <input
                       type="text"
-                      value={config.serverAddr}
-                      onChange={(e) => onChangeConfig({ ...config, serverAddr: e.target.value })}
-                      placeholder="如 1.2.3.4 或 t.example.com"
+                      value={tunnel.serverAddr}
+                      onChange={(e) => onUpdateTunnel(tunnel.id, { serverAddr: e.target.value })}
+                      placeholder="如 1.2.3.4"
                       className="w-full rounded-lg bg-slate-950 border border-slate-700/80 px-3 py-1.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
                     />
                   </div>
@@ -339,43 +390,43 @@ export default function EngineDrawer({
                     <label className="block text-[11px] text-slate-400 mb-1">FRP 端口</label>
                     <input
                       type="number"
-                      value={config.serverPort}
+                      value={tunnel.serverPort}
                       onChange={(e) =>
-                        onChangeConfig({ ...config, serverPort: Number(e.target.value) || 7000 })
+                        onUpdateTunnel(tunnel.id, { serverPort: Number(e.target.value) || 7000 })
                       }
                       className="w-full rounded-lg bg-slate-950 border border-slate-700/80 px-3 py-1.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
                     />
                   </div>
                 </div>
 
-                {config.provider === 'frp-https' && (
+                {tunnel.provider === 'frp-https' && (
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-1">
                       泛域名基础后缀（需已解析 <code className="text-slate-300">*.域名</code> 到 VPS）
                     </label>
                     <input
                       type="text"
-                      value={config.baseDomain}
-                      onChange={(e) => onChangeConfig({ ...config, baseDomain: e.target.value })}
-                      placeholder="如 t.example.com"
+                      value={tunnel.baseDomain}
+                      onChange={(e) => onUpdateTunnel(tunnel.id, { baseDomain: e.target.value })}
+                      placeholder="如 vps.example.com"
                       className="w-full rounded-lg bg-slate-950 border border-slate-700/80 px-3 py-1.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
                     />
                   </div>
                 )}
 
                 <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">认证 Token (frps auth.token)</label>
+                  <label className="block text-[11px] text-slate-400 mb-1">认证 Token</label>
                   <input
                     type="password"
-                    value={config.token}
-                    onChange={(e) => onChangeConfig({ ...config, token: e.target.value })}
+                    value={tunnel.token}
+                    onChange={(e) => onUpdateTunnel(tunnel.id, { token: e.target.value })}
                     placeholder="填写 VPS 上的 frps 认证 Token"
                     className="w-full rounded-lg bg-slate-950 border border-slate-700/80 px-3 py-1.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none font-mono"
                   />
                 </div>
 
-                {config.provider === 'frp-https' && (
-                  <div className="pt-1">
+                {tunnel.provider === 'frp-https' && (
+                  <div>
                     <button
                       type="button"
                       disabled={testingVPS}
@@ -402,14 +453,13 @@ export default function EngineDrawer({
           )}
         </div>
 
-        {/* Footer */}
         <div className="px-5 py-3.5 border-t border-slate-800 bg-slate-950/60 flex justify-end">
           <button
             type="button"
             onClick={onClose}
             className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition"
           >
-            完成配置，返回拓扑画布
+            完成配置，返回画布
           </button>
         </div>
       </div>

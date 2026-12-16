@@ -45,29 +45,45 @@ type ErrorHint struct {
 
 // NodeStatus represents the live runtime state of a single LocalNode -> Remote mapping.
 type NodeStatus struct {
-	NodeID     string     `json:"nodeId"`
-	State      string     `json:"state"` // "stopped" | "starting" | "running" | "error"
-	PublicURL  string     `json:"publicUrl"`
-	Subdomain  string     `json:"subdomain,omitempty"`
-	RemotePort int        `json:"remotePort,omitempty"`
-	Error      string     `json:"error,omitempty"`
-	ErrorHint  *ErrorHint `json:"errorHint,omitempty"`
+	NodeID         string     `json:"nodeId"`
+	State          string     `json:"state"` // "stopped" | "starting" | "running" | "error"
+	PublicURL      string     `json:"publicUrl"`
+	Subdomain      string     `json:"subdomain,omitempty"`
+	RemotePort     int        `json:"remotePort,omitempty"`
+	ReconnectCount int        `json:"reconnectCount,omitempty"`
+	Error          string     `json:"error,omitempty"`
+	ErrorHint      *ErrorHint `json:"errorHint,omitempty"`
 }
 
-// StatusSnapshot is sent to the frontend whenever overall or per-node tunnel state changes.
+// TunnelRuntimeStatus represents the live state of one TunnelProfile.
+type TunnelRuntimeStatus struct {
+	TunnelID       string     `json:"tunnelId"`
+	Provider       string     `json:"provider"`
+	State          string     `json:"state"`
+	StartedAt      int64      `json:"startedAt"`
+	ActiveProtocol string     `json:"activeProtocol,omitempty"`
+	TUNBypassed    bool       `json:"tunBypassed,omitempty"`
+	ReconnectCount int        `json:"reconnectCount,omitempty"`
+	Error          string     `json:"error,omitempty"`
+	ErrorHint      *ErrorHint `json:"errorHint,omitempty"`
+}
+
+// StatusSnapshot is sent to the frontend whenever overall, per-tunnel, or per-node state changes.
 type StatusSnapshot struct {
-	State     string                `json:"state"`
-	Provider  string                `json:"provider"`
-	PublicURL string                `json:"publicUrl"` // Primary running URL (used by tray copy)
-	StartedAt int64                 `json:"startedAt"` // Unix milliseconds; 0 if stopped
-	Error     string                `json:"error"`
-	ErrorHint *ErrorHint            `json:"errorHint,omitempty"`
-	Nodes     map[string]NodeStatus `json:"nodes"`
+	State     string                         `json:"state"`
+	Provider  string                         `json:"provider"`
+	PublicURL string                         `json:"publicUrl"` // Primary running URL (used by tray copy)
+	StartedAt int64                          `json:"startedAt"` // Earliest running timestamp; 0 if stopped
+	Error     string                         `json:"error"`
+	ErrorHint *ErrorHint                     `json:"errorHint,omitempty"`
+	Tunnels   map[string]TunnelRuntimeStatus `json:"tunnels"`
+	Nodes     map[string]NodeStatus          `json:"nodes"`
 }
 
 // LogEntry represents a single captured log line.
 type LogEntry struct {
 	Timestamp string `json:"timestamp"`
+	TunnelID  string `json:"tunnelId,omitempty"`
 	Stream    string `json:"stream"` // "frpc" | "cloudflared" | "system"
 	Line      string `json:"line"`
 }
@@ -120,11 +136,12 @@ func (b *LogBuffer) Clear() {
 
 // ProviderCallbacks bridges a pluggable Provider back to the unified Manager.
 type ProviderCallbacks struct {
-	BinaryPath   string // Path to external binary if needed (e.g. cloudflared)
-	EmitLog      func(stream, line string)
-	SetSecrets   func(secrets []string)
-	UpdateNode   func(ns NodeStatus)
-	UpdateGlobal func(state, errMsg string, hint *ErrorHint)
+	BinaryPath       string // Path to external binary if needed (e.g. cloudflared)
+	EmitLog          func(stream, line string)
+	SetSecrets       func(secrets []string)
+	UpdateNode       func(ns NodeStatus)
+	UpdateGlobal     func(state, errMsg string, hint *ErrorHint)
+	UpdateTunnelMeta func(activeProtocol string, tunBypassed bool, reconnectCount int)
 }
 
 // Provider is the pluggable tunnel engine interface.

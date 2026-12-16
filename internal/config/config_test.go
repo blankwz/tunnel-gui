@@ -77,3 +77,25 @@ func TestStoreSaveAndLoad(t *testing.T) {
 		t.Fatalf("unexpected loaded node[1]: %+v", loaded.Nodes[1])
 	}
 }
+
+func TestMultiTunnelPoolAndConfigForTunnel(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Tunnels = []TunnelProfile{
+		{ID: "tun-frp", Name: "HK VPS", Provider: ProviderFRPHTTPS, ServerAddr: "1.2.3.4", BaseDomain: "vps.example.com", Token: "tok"},
+		{ID: "tun-cf", Name: "CF Quick", Provider: ProviderCFQuick},
+	}
+	cfg.Nodes = []LocalNode{
+		{ID: "n1", TunnelID: "tun-frp", Host: "127.0.0.1", Port: 8787, Scheme: "http", Enabled: true, Subdomain: "mcp"},
+		{ID: "n2", TunnelID: "tun-cf", Host: "127.0.0.1", Port: 8787, Scheme: "http", Enabled: true},
+	}
+	cfg.Normalize()
+
+	subFRP, profFRP, ok := cfg.ConfigForTunnel("tun-frp")
+	if !ok || profFRP.Provider != ProviderFRPHTTPS || len(subFRP.Nodes) != 1 || subFRP.Nodes[0].ID != "n1" {
+		t.Fatalf("unexpected subFRP: ok=%v prof=%+v nodes=%+v", ok, profFRP, subFRP.Nodes)
+	}
+	subCF, profCF, ok := cfg.ConfigForTunnel("tun-cf")
+	if !ok || profCF.Provider != ProviderCFQuick || len(subCF.Nodes) != 1 || subCF.Nodes[0].ID != "n2" {
+		t.Fatalf("unexpected subCF: ok=%v prof=%+v nodes=%+v", ok, profCF, subCF.Nodes)
+	}
+}

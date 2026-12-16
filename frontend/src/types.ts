@@ -1,12 +1,33 @@
 export type TunnelProvider = 'cf-quick' | 'cf-zt' | 'frp-https' | 'frp-tcp';
-export type ViewMode = 'topology' | 'list';
+export type ViewMode = 'topology' | 'port' | 'list';
 export type TargetScheme = 'http' | 'https';
 export type FRPProtocol = 'tcp' | 'quic' | 'wss';
 export type CFProtocol = 'auto' | 'http2' | 'quic';
 export type TunnelState = 'stopped' | 'starting' | 'running' | 'error';
 
+export interface TunnelProfile {
+  id: string;
+  name: string;
+  provider: TunnelProvider;
+
+  // FRP / VPS
+  serverAddr: string;
+  serverPort: number;
+  baseDomain: string;
+  token: string;
+  protocol: FRPProtocol;
+  useCompression: boolean;
+
+  // Cloudflare
+  cfToken: string;
+  cfProtocol: CFProtocol;
+  cfNoTlsVerify: boolean;
+  cfExtraArgs: string;
+}
+
 export interface LocalNode {
   id: string;
+  tunnelId: string;
   name: string;
   host: string;
   port: number;
@@ -22,6 +43,7 @@ export interface AppConfig {
   provider: TunnelProvider;
   viewMode: ViewMode;
   hasGuided: boolean;
+  tunnels: TunnelProfile[];
   nodes: LocalNode[];
 
   // FRP / VPS
@@ -43,6 +65,7 @@ export interface AppConfig {
   rewriteHostHeader: boolean;
   precheckLocalPort: boolean;
   minimizeToTray: boolean;
+  minimizeToTrayInit?: boolean;
   autoStart: boolean;
 }
 
@@ -62,6 +85,19 @@ export interface NodeStatus {
   publicUrl: string;
   subdomain?: string;
   remotePort?: number;
+  reconnectCount?: number;
+  error?: string;
+  errorHint?: ErrorHint | null;
+}
+
+export interface TunnelRuntimeStatus {
+  tunnelId: string;
+  provider: TunnelProvider;
+  state: TunnelState;
+  startedAt: number;
+  activeProtocol?: string;
+  tunBypassed?: boolean;
+  reconnectCount?: number;
   error?: string;
   errorHint?: ErrorHint | null;
 }
@@ -73,11 +109,13 @@ export interface TunnelStatus {
   startedAt: number;
   error: string;
   errorHint?: ErrorHint | null;
+  tunnels: Record<string, TunnelRuntimeStatus>;
   nodes: Record<string, NodeStatus>;
 }
 
 export interface LogEntry {
   timestamp: string;
+  tunnelId?: string;
   stream: 'frpc' | 'cloudflared' | 'system' | string;
   line: string;
 }
@@ -263,9 +301,27 @@ export const DEFAULT_CONFIG: AppConfig = {
   provider: 'cf-quick',
   viewMode: 'topology',
   hasGuided: false,
+  tunnels: [
+    {
+      id: 'tun-1',
+      name: 'CF 快速隧道',
+      provider: 'cf-quick',
+      serverAddr: '',
+      serverPort: 7000,
+      baseDomain: '',
+      token: '',
+      protocol: 'tcp',
+      useCompression: false,
+      cfToken: '',
+      cfProtocol: 'http2',
+      cfNoTlsVerify: false,
+      cfExtraArgs: '',
+    },
+  ],
   nodes: [
     {
       id: 'node-1',
+      tunnelId: 'tun-1',
       name: '默认服务',
       host: '127.0.0.1',
       port: 8787,
@@ -290,6 +346,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   cfExtraArgs: '',
   rewriteHostHeader: true,
   precheckLocalPort: true,
-  minimizeToTray: false,
+  minimizeToTray: true,
+  minimizeToTrayInit: true,
   autoStart: false,
 };

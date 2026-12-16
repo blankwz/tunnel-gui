@@ -22,11 +22,15 @@ interface WailsAppAPI {
   DownloadCloudflared(): Promise<BinaryStatus>;
   StartTunnel(cfg: AppConfig): Promise<TunnelStatus>;
   StopTunnel(): Promise<TunnelStatus>;
+  StartTunnelByID(cfg: AppConfig, tunnelId: string): Promise<TunnelStatus>;
+  StopTunnelByID(tunnelId: string): Promise<TunnelStatus>;
   StartNode(cfg: AppConfig, nodeId: string): Promise<TunnelStatus>;
   StopNode(nodeId: string): Promise<TunnelStatus>;
   GetTunnelStatus(): Promise<TunnelStatus>;
   GetLogs(): Promise<LogEntry[]>;
   ClearLogs(): Promise<void>;
+  GetLogFilePath(): Promise<string>;
+  OpenLogDir(): Promise<void>;
   CheckLocalTarget(host: string, port: number): Promise<LocalTargetStatus>;
   CheckAllLocalTargets(nodes: LocalNode[]): Promise<Record<string, LocalTargetStatus>>;
   TestPublicEndpoint(publicUrl: string, provider: string, serverAddr: string, remotePort: number): Promise<PublicProbeResult>;
@@ -75,6 +79,7 @@ let mockStatus: TunnelStatus = {
   startedAt: 0,
   error: '',
   errorHint: null,
+  tunnels: {},
   nodes: {},
 };
 
@@ -146,6 +151,12 @@ export const backend = {
       startedAt: Date.now(),
       error: '',
       errorHint: null,
+      tunnels: Object.fromEntries(
+        cfg.tunnels.map((t) => [
+          t.id,
+          { tunnelId: t.id, provider: t.provider, state: 'running', startedAt: Date.now() },
+        ]),
+      ),
       nodes,
     };
     return mockStatus;
@@ -161,7 +172,59 @@ export const backend = {
       startedAt: 0,
       error: '',
       errorHint: null,
+      tunnels: {},
       nodes: {},
+    };
+    return mockStatus;
+  },
+
+  async startTunnelByID(cfg: AppConfig, tunnelId: string): Promise<TunnelStatus> {
+    const app = getApp();
+    if (app) return app.StartTunnelByID(cfg, tunnelId);
+    const tun = cfg.tunnels.find((t) => t.id === tunnelId);
+    if (!tun) return mockStatus;
+    mockConfig = { ...cfg };
+    const nextNodes = { ...mockStatus.nodes };
+    for (const n of cfg.nodes) {
+      if (n.tunnelId === tunnelId && n.enabled) {
+        nextNodes[n.id] = {
+          nodeId: n.id,
+          state: 'running',
+          publicUrl:
+            tun.provider === 'cf-quick'
+              ? `https://demo-${n.port}.trycloudflare.com`
+              : `https://${n.subdomain || 'q-demo'}.${tun.baseDomain || 'example.com'}`,
+        };
+      }
+    }
+    mockStatus = {
+      ...mockStatus,
+      state: 'running',
+      startedAt: mockStatus.startedAt || Date.now(),
+      tunnels: {
+        ...mockStatus.tunnels,
+        [tunnelId]: { tunnelId, provider: tun.provider, state: 'running', startedAt: Date.now() },
+      },
+      nodes: nextNodes,
+    };
+    return mockStatus;
+  },
+
+  async stopTunnelByID(tunnelId: string): Promise<TunnelStatus> {
+    const app = getApp();
+    if (app) return app.StopTunnelByID(tunnelId);
+    const nextTunnels = { ...mockStatus.tunnels };
+    nextTunnels[tunnelId] = {
+      tunnelId,
+      provider: nextTunnels[tunnelId]?.provider || 'cf-quick',
+      state: 'stopped',
+      startedAt: 0,
+    };
+    const anyRunning = Object.values(nextTunnels).some((t) => t.state === 'running');
+    mockStatus = {
+      ...mockStatus,
+      state: anyRunning ? 'running' : 'stopped',
+      tunnels: nextTunnels,
     };
     return mockStatus;
   },
@@ -222,6 +285,17 @@ export const backend = {
   async clearLogs(): Promise<void> {
     const app = getApp();
     if (app) return app.ClearLogs();
+  },
+
+  async getLogFilePath(): Promise<string> {
+    const app = getApp();
+    if (app) return app.GetLogFilePath();
+    return '';
+  },
+
+  async openLogDir(): Promise<void> {
+    const app = getApp();
+    if (app) return app.OpenLogDir();
   },
 
   async checkLocalTarget(host: string, port: number): Promise<LocalTargetStatus> {

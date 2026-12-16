@@ -38,6 +38,12 @@ func ensureFrpLoggerHooked() {
 	})
 }
 
+func activeFrpLogSinkCount() int {
+	globalDispatcher.mu.RLock()
+	defer globalDispatcher.mu.RUnlock()
+	return len(globalDispatcher.sinks)
+}
+
 func registerFrpLogSink(fn logSinkFunc) func() {
 	ensureFrpLoggerHooked()
 	globalDispatcher.mu.Lock()

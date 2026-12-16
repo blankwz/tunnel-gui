@@ -15,7 +15,7 @@ const (
 	keyQueryValue   = 0x0001
 	regSZ           = 1
 	runKeyPath      = `Software\Microsoft\Windows\CurrentVersion\Run`
-	appRegValueName = "SBTunnelGUI"
+	appRegValueName = "TunnelGUI"
 )
 
 var (

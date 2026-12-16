@@ -17,11 +17,15 @@ const (
 	wmRButtonUp     = 0x0205
 
 	nimAdd    = 0x00000000
+	nimModify = 0x00000001
 	nimDelete = 0x00000002
 
 	nifMessage = 0x00000001
 	nifIcon    = 0x00000002
 	nifTip     = 0x00000004
+	nifInfo    = 0x00000010
+
+	niifInfo = 0x00000001
 
 	mfString    = 0x00000000
 	mfSeparator = 0x00000800
@@ -107,10 +111,11 @@ type notifyIconDataW struct {
 
 // TrayCallbacks defines actions invoked from the Windows system tray icon menu.
 type TrayCallbacks struct {
-	IconData  []byte
-	OnShow    func()
-	OnCopyURL func()
-	OnQuit    func()
+	IconData    []byte
+	PNGIconData []byte
+	OnShow      func()
+	OnCopyURL   func()
+	OnQuit      func()
 }
 
 // Tray manages a lightweight native Win32 system tray icon (zero CGO).
@@ -161,12 +166,35 @@ func (t *Tray) Stop() {
 	}
 }
 
+// Notify shows a native Windows tray balloon/toast notification.
+func (t *Tray) Notify(title, message string) {
+	t.mu.Lock()
+	hwnd := t.hwnd
+	t.mu.Unlock()
+	if hwnd == 0 {
+		return
+	}
+	var nid notifyIconDataW
+	nid.Size = uint32(unsafe.Sizeof(nid))
+	nid.Hwnd = hwnd
+	nid.ID = 1
+	nid.Flags = nifInfo
+	nid.InfoFlags = niifInfo
+	if titleUTF16, err := syscall.UTF16FromString(title); err == nil {
+		copy(nid.InfoTitle[:], titleUTF16)
+	}
+	if msgUTF16, err := syscall.UTF16FromString(message); err == nil {
+		copy(nid.Info[:], msgUTF16)
+	}
+	_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+}
+
 func (t *Tray) runLoop() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
-	className, _ := syscall.UTF16PtrFromString("SBTunnelGUITrayWindow")
+	className, _ := syscall.UTF16PtrFromString("TunnelGUITrayWindow")
 	wndProc := syscall.NewCallback(trayWndProc)
 
 	wc := wndClassExW{
@@ -193,7 +221,7 @@ func (t *Tray) runLoop() {
 	t.hwnd = hwnd
 	t.mu.Unlock()
 
-	t.addIcon(hInst, hwnd, "SB Tunnel GUI - Self-Hosted HTTPS Tunnel")
+	t.addIcon(hInst, hwnd, "Tunnel GUI")
 
 	var m msg
 	for {
@@ -251,7 +279,7 @@ func (t *Tray) showContextMenu(hwnd uintptr) {
 
 	showText, _ := syscall.UTF16PtrFromString("显示主窗口")
 	copyText, _ := syscall.UTF16PtrFromString("复制公网 URL")
-	quitText, _ := syscall.UTF16PtrFromString("退出 SB Tunnel GUI")
+	quitText, _ := syscall.UTF16PtrFromString("退出 Tunnel GUI")
 
 	_, _, _ = procAppendMenuW.Call(hMenu, mfString, menuIDShow, uintptr(unsafe.Pointer(showText)))
 	_, _, _ = procAppendMenuW.Call(hMenu, mfString, menuIDCopy, uintptr(unsafe.Pointer(copyText)))

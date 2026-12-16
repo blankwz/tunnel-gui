@@ -111,6 +111,15 @@ func setCachedPreferredIface(name string) {
 	preferredMu.Unlock()
 }
 
+// ClearPreferredIfaceCache invalidates the cached physical NIC so the next dial re-evaluates routes
+// (useful after network switches, sleep/wake, or tunnel reconnects).
+func ClearPreferredIfaceCache() {
+	preferredMu.Lock()
+	preferredIface = ""
+	preferredCachedAt = time.Time{}
+	preferredMu.Unlock()
+}
+
 // PhysicalInterfaces returns active physical IPv4-capable interfaces ordered with the cached/default-route interface first.
 func PhysicalInterfaces() []PhysicalInterface {
 	ifaces, err := net.Interfaces()
@@ -220,11 +229,25 @@ func DialDirectContext(ctx context.Context, network, addr string, timeout time.D
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	host, _, err := net.SplitHostPort(addr)
+	host, port, err := net.SplitHostPort(addr)
 	if err == nil && IsLoopbackHost(host) {
 		d := &net.Dialer{Timeout: timeout}
 		conn, err := d.DialContext(ctx, network, addr)
 		return conn, "loopback", err
+	}
+
+	// If addr uses a domain name (not an IP) while TUN is active, resolve its real IPv4
+	// via public DNS over the physical NIC first so we never dial a Fake-IP (198.18.0.0/15).
+	dialAddr := addr
+	if err == nil && host != "" && net.ParseIP(host) == nil && HasActiveTUN() {
+		if addrs, rErr := LookupHostDirect(ctx, host); rErr == nil {
+			for _, a := range addrs {
+				if ip := net.ParseIP(a); ip != nil && ip.To4() != nil && !IsFakeIPRange(ip) {
+					dialAddr = net.JoinHostPort(ip.String(), port)
+					break
+				}
+			}
+		}
 	}
 
 	ifaces := PhysicalInterfaces()
@@ -233,8 +256,9 @@ func DialDirectContext(ctx context.Context, network, addr string, timeout time.D
 	}
 
 	if len(ifaces) == 1 {
-		conn, err := dialOnInterface(ctx, network, addr, ifaces[0], timeout)
+		conn, err := dialOnInterface(ctx, network, dialAddr, ifaces[0], timeout)
 		if err != nil {
+			ClearPreferredIfaceCache()
 			return nil, "", fmt.Errorf("物理网卡直连失败 (%s): %w", ifaces[0].Name, err)
 		}
 		setCachedPreferredIface(ifaces[0].Name)
@@ -263,7 +287,7 @@ func DialDirectContext(ctx context.Context, network, addr string, timeout time.D
 				case <-time.After(120 * time.Millisecond):
 				}
 			}
-			conn, err := dialOnInterface(raceCtx, network, addr, iface, timeout)
+			conn, err := dialOnInterface(raceCtx, network, dialAddr, iface, timeout)
 			ch <- dialRes{conn: conn, iface: iface.Name, err: err}
 		}()
 	}
@@ -303,6 +327,7 @@ func DialDirectContext(ctx context.Context, network, addr string, timeout time.D
 	if winner != nil {
 		return winner.conn, winner.iface, nil
 	}
+	ClearPreferredIfaceCache()
 	return nil, "", fmt.Errorf("物理网卡直连失败: %w", lastErr)
 }
 

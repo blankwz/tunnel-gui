@@ -267,8 +267,16 @@ export default function AdvancedDrawer({
         {tab === 'logs' && (
           <div className="flex-1 flex flex-col min-h-0">
             <div className="flex items-center justify-between px-4 py-2 border-b border-slate-800/80 bg-slate-950/50">
-              <span className="text-[11px] text-slate-400">保留最近 500 行（Token 已自动脱敏）</span>
-              <div className="flex gap-2">
+              <span className="text-[11px] text-slate-400">保留最近 500 行（同步落盘轮转 · 已脱敏）</span>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => backend.openLogDir().catch(() => {})}
+                  title="在文件管理器中打开持久化日志目录 (tunnel-gui.log)"
+                  className="text-[11px] px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-sky-300"
+                >
+                  日志目录
+                </button>
                 <button
                   type="button"
                   onClick={handleCopyLogs}

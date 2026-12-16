@@ -14,13 +14,15 @@ import (
 )
 
 const (
-	quicFallbackThreshold = 3
-	quicFallbackWindow    = 45 * time.Second
-	maxCFAutoRestarts     = 3
+	quicFallbackThreshold   = 3
+	quicFallbackWindow      = 45 * time.Second
+	maxCFAutoRestarts       = 3
+	cfHealthyResetDuration  = 60 * time.Second
 )
 
 type cfInstance struct {
 	nodeID string
+	node   config.LocalNode
 	cmd    *exec.Cmd
 	guard  *processGuard
 	doneCh chan struct{}
@@ -68,9 +70,12 @@ type CFProvider struct {
 	stopCh       chan struct{}
 	fallbackOnce bool
 	restartCount int
+	nodeRestarts map[string]int
+	pendingReconn int
 	activeCfg    config.Config
 	activeCB     ProviderCallbacks
 	manualStopID map[string]bool
+	runningNodes map[string]config.LocalNode
 }
 
 // NewCFProvider creates a Cloudflare provider for the given mode ("cf-quick" or "cf-zt").
@@ -78,6 +83,8 @@ func NewCFProvider(providerID string) *CFProvider {
 	return &CFProvider{
 		providerID:   providerID,
 		manualStopID: make(map[string]bool),
+		nodeRestarts: make(map[string]int),
+		runningNodes: make(map[string]config.LocalNode),
 	}
 }
 
@@ -99,7 +106,10 @@ func (p *CFProvider) Start(cfg config.Config, cb ProviderCallbacks) error {
 	p.stopping = false
 	p.fallbackOnce = false
 	p.restartCount = 0
+	p.pendingReconn = 0
+	p.nodeRestarts = make(map[string]int)
 	p.manualStopID = make(map[string]bool)
+	p.runningNodes = make(map[string]config.LocalNode)
 	p.stopCh = make(chan struct{})
 	p.activeCfg = cfg
 	p.activeCB = cb
@@ -180,7 +190,9 @@ func (p *CFProvider) StopNode(nodeID string) error {
 	}
 	p.instances = kept
 	p.manualStopID[nodeID] = true
-	noMore := len(kept) == 0
+	delete(p.runningNodes, nodeID)
+	delete(p.nodeRestarts, nodeID)
+	noMore := len(kept) == 0 && p.pendingReconn == 0
 	cb := p.activeCB
 	p.mu.Unlock()
 
@@ -219,6 +231,14 @@ func (p *CFProvider) triggerHTTP2Fallback() {
 	p.fallbackOnce = true
 	nextCfg := p.activeCfg
 	nextCfg.CFProtocol = config.CFProtocolHTTP2
+	if p.providerID == config.ProviderCFQuick && len(p.runningNodes) > 0 {
+		nodes := make([]config.LocalNode, 0, len(p.runningNodes))
+		for _, n := range p.runningNodes {
+			n.Enabled = true
+			nodes = append(nodes, n)
+		}
+		nextCfg.Nodes = nodes
+	}
 	p.activeCfg = nextCfg
 	cb := p.activeCB
 	insts := append([]*cfInstance(nil), p.instances...)
@@ -226,6 +246,9 @@ func (p *CFProvider) triggerHTTP2Fallback() {
 	p.mu.Unlock()
 
 	cb.EmitLog("system", "⚡ 检测到 QUIC/UDP 连续超时，正在自动切换为更稳定的 HTTP/2 (TCP 443) 协议重连...")
+	if cb.UpdateTunnelMeta != nil {
+		cb.UpdateTunnelMeta(config.CFProtocolHTTP2, false, -1)
+	}
 	cb.UpdateGlobal(StateStarting, "", nil)
 
 	// Terminate stalled QUIC processes
@@ -281,6 +304,9 @@ func (p *CFProvider) scheduleReconnect(lastErr string, lastHint *ErrorHint) bool
 
 	backoff := time.Duration(attempt*attempt+1) * time.Second // 2s, 5s, 10s
 	cb.EmitLog("system", fmt.Sprintf("⚠ 隧道连接中断（%s），%v 后自动第 %d/%d 次重连（HTTP/2）...", lastErr, backoff, attempt, maxCFAutoRestarts))
+	if cb.UpdateTunnelMeta != nil {
+		cb.UpdateTunnelMeta(config.CFProtocolHTTP2, false, attempt)
+	}
 	cb.UpdateGlobal(StateStarting, "", nil)
 
 	go func() {
@@ -303,6 +329,91 @@ func (p *CFProvider) scheduleReconnect(lastErr string, lastHint *ErrorHint) bool
 		}
 	}()
 	return true
+}
+
+// scheduleNodeReconnect restarts only the single failed CF Quick node without interrupting other healthy lines.
+func (p *CFProvider) scheduleNodeReconnect(node config.LocalNode, lastErr string, lastHint *ErrorHint) bool {
+	if lastHint != nil && (lastHint.Code == "invalid_cf_token" || lastHint.Code == "rate_limit_429") {
+		return false
+	}
+
+	p.mu.Lock()
+	if p.stopping || p.manualStopID[node.ID] {
+		p.mu.Unlock()
+		return false
+	}
+	if p.nodeRestarts[node.ID] >= maxCFAutoRestarts {
+		p.mu.Unlock()
+		return false
+	}
+	p.nodeRestarts[node.ID]++
+	attempt := p.nodeRestarts[node.ID]
+	p.pendingReconn++
+	stopCh := p.stopCh
+	nextCfg := p.activeCfg
+	nextCfg.CFProtocol = config.CFProtocolHTTP2
+	node.Enabled = true
+	nextCfg.Nodes = []config.LocalNode{node}
+	cb := p.activeCB
+	totalReconn := p.maxNodeRestartsLocked()
+	p.mu.Unlock()
+
+	backoff := time.Duration(attempt*attempt+1) * time.Second // 2s, 5s, 10s
+	cb.EmitLog("system", fmt.Sprintf("⚠ 节点 :%d 连接中断（%s），%v 后自动第 %d/%d 次重连（HTTP/2）...", node.Port, lastErr, backoff, attempt, maxCFAutoRestarts))
+	cb.UpdateNode(NodeStatus{
+		NodeID:         node.ID,
+		State:          StateStarting,
+		ReconnectCount: attempt,
+		ErrorHint:      lastHint,
+	})
+	if cb.UpdateTunnelMeta != nil {
+		cb.UpdateTunnelMeta(config.CFProtocolHTTP2, false, totalReconn)
+	}
+
+	go func() {
+		defer func() {
+			p.mu.Lock()
+			if p.pendingReconn > 0 {
+				p.pendingReconn--
+			}
+			p.mu.Unlock()
+		}()
+
+		select {
+		case <-stopCh:
+			return
+		case <-time.After(backoff):
+		}
+
+		p.mu.Lock()
+		if p.stopping || p.manualStopID[node.ID] {
+			p.mu.Unlock()
+			return
+		}
+		p.mu.Unlock()
+
+		if err := p.startQuick(nextCfg, cb, false); err != nil {
+			cb.EmitLog("system", fmt.Sprintf("节点 :%d 自动重连失败: %s", node.Port, err.Error()))
+			cb.UpdateNode(NodeStatus{
+				NodeID:         node.ID,
+				State:          StateError,
+				ReconnectCount: attempt,
+				Error:          err.Error(),
+				ErrorHint:      lastHint,
+			})
+		}
+	}()
+	return true
+}
+
+func (p *CFProvider) maxNodeRestartsLocked() int {
+	best := p.restartCount
+	for _, c := range p.nodeRestarts {
+		if c > best {
+			best = c
+		}
+	}
+	return best
 }
 
 func (p *CFProvider) startQuick(cfg config.Config, cb ProviderCallbacks, runPrecheck bool) error {
@@ -352,16 +463,23 @@ func (p *CFProvider) startQuick(cfg config.Config, cb ProviderCallbacks, runPrec
 			_ = p.Stop()
 			return err
 		}
+		inst.node = node
 
 		p.mu.Lock()
 		p.instances = append(p.instances, inst)
+		p.runningNodes[node.ID] = node
+		nodeAttempt := p.nodeRestarts[node.ID]
+		totalReconn := p.maxNodeRestartsLocked()
 		p.mu.Unlock()
 
 		countMu.Lock()
 		activeCount++
 		countMu.Unlock()
 
-		cb.UpdateNode(NodeStatus{NodeID: node.ID, State: StateStarting})
+		if cb.UpdateTunnelMeta != nil {
+			cb.UpdateTunnelMeta(cfg.CFProtocol, false, totalReconn)
+		}
+		cb.UpdateNode(NodeStatus{NodeID: node.ID, State: StateStarting, ReconnectCount: nodeAttempt})
 		cb.EmitLog("system", fmt.Sprintf("启动 Cloudflare Quick Tunnel [:%d] (protocol=%s, PID %d)", node.Port, cfg.CFProtocol, inst.cmd.Process.Pid))
 
 		go func(inst *cfInstance, node config.LocalNode, outPipe, errPipe io.ReadCloser, gen int64) {
@@ -379,10 +497,14 @@ func (p *CFProvider) startQuick(cfg config.Config, cb ProviderCallbacks, runPrec
 					cb.EmitLog("cloudflared", fmt.Sprintf("[:%d] %s", node.Port, line))
 					if u := ExtractQuickTunnelURL(line); u != "" && !nodeReady {
 						nodeReady = true
+						p.mu.Lock()
+						curReconn := p.nodeRestarts[node.ID]
+						p.mu.Unlock()
 						cb.UpdateNode(NodeStatus{
-							NodeID:    node.ID,
-							State:     StateRunning,
-							PublicURL: u,
+							NodeID:         node.ID,
+							State:          StateRunning,
+							PublicURL:      u,
+							ReconnectCount: curReconn,
 						})
 						cb.EmitLog("system", fmt.Sprintf("节点 :%d 已上线 → %s", node.Port, u))
 						countMu.Lock()
@@ -391,6 +513,24 @@ func (p *CFProvider) startQuick(cfg config.Config, cb ProviderCallbacks, runPrec
 							cb.UpdateGlobal(StateRunning, "", nil)
 						}
 						countMu.Unlock()
+
+						// Reset per-node reconnect backoff counter after sustained healthy runtime (60s)
+						if curReconn > 0 {
+							go func(nID string, done <-chan struct{}) {
+								select {
+								case <-done:
+									return
+								case <-time.After(cfHealthyResetDuration):
+									p.mu.Lock()
+									p.nodeRestarts[nID] = 0
+									rem := p.maxNodeRestartsLocked()
+									p.mu.Unlock()
+									if cb.UpdateTunnelMeta != nil {
+										cb.UpdateTunnelMeta(cfg.CFProtocol, false, rem)
+									}
+								}
+							}(node.ID, inst.doneCh)
+						}
 					}
 					if isQUICTimeoutLine(line) && cfg.CFProtocol != config.CFProtocolHTTP2 {
 						if quicTracker.Record(time.Now()) >= quicFallbackThreshold {
@@ -427,10 +567,12 @@ func (p *CFProvider) startQuick(cfg config.Config, cb ProviderCallbacks, runPrec
 			}
 			p.instances = nextInsts
 			globalRemaining := len(p.instances)
+			pendingReconn := p.pendingReconn
 			p.mu.Unlock()
 
 			close(inst.doneCh)
 
+			reconnecting := false
 			if wasStopping || isFallback {
 				if wasStopping {
 					cb.UpdateNode(NodeStatus{NodeID: node.ID, State: StateStopped})
@@ -443,25 +585,35 @@ func (p *CFProvider) startQuick(cfg config.Config, cb ProviderCallbacks, runPrec
 				hintMu.Lock()
 				h := lastHint
 				hintMu.Unlock()
-				cb.UpdateNode(NodeStatus{
-					NodeID:    node.ID,
-					State:     StateError,
-					Error:     errMsg,
-					ErrorHint: h,
-				})
-				cb.EmitLog("system", fmt.Sprintf("节点 :%d 异常退出: %s", node.Port, errMsg))
+				if p.scheduleNodeReconnect(node, errMsg, h) {
+					reconnecting = true
+				} else {
+					p.mu.Lock()
+					delete(p.runningNodes, node.ID)
+					p.mu.Unlock()
+					cb.UpdateNode(NodeStatus{
+						NodeID:    node.ID,
+						State:     StateError,
+						Error:     errMsg,
+						ErrorHint: h,
+					})
+					cb.EmitLog("system", fmt.Sprintf("节点 :%d 异常退出: %s", node.Port, errMsg))
+				}
 			}
 
 			countMu.Lock()
 			activeCount--
 			countMu.Unlock()
 
-			if globalRemaining == 0 && !isFallback {
+			if globalRemaining == 0 && !isFallback && !reconnecting && pendingReconn == 0 {
 				p.mu.Lock()
 				wasStop := p.stopping || p.manualStopID[node.ID]
+				stillPending := p.pendingReconn > 0
 				p.mu.Unlock()
 
-				if wasStop {
+				if stillPending {
+					// Another node is already scheduled to reconnect
+				} else if wasStop {
 					cb.UpdateGlobal(StateStopped, "", nil)
 				} else {
 					hintMu.Lock()
@@ -471,9 +623,7 @@ func (p *CFProvider) startQuick(cfg config.Config, cb ProviderCallbacks, runPrec
 					if waitErr != nil {
 						errMsg = waitErr.Error()
 					}
-					if !p.scheduleReconnect(errMsg, h) {
-						cb.UpdateGlobal(StateError, errMsg, h)
-					}
+					cb.UpdateGlobal(StateError, errMsg, h)
 				}
 			}
 			_ = gen
@@ -498,14 +648,19 @@ func (p *CFProvider) startZeroTrust(cfg config.Config, cb ProviderCallbacks) err
 
 	p.mu.Lock()
 	p.instances = []*cfInstance{inst}
+	reconnCount := p.restartCount
 	p.mu.Unlock()
 
+	if cb.UpdateTunnelMeta != nil {
+		cb.UpdateTunnelMeta(cfg.CFProtocol, false, reconnCount)
+	}
 	nodes := cfg.EnabledNodes()
 	for _, n := range nodes {
 		cb.UpdateNode(NodeStatus{
-			NodeID:    n.ID,
-			State:     StateStarting,
-			PublicURL: n.PublicHint,
+			NodeID:         n.ID,
+			State:          StateStarting,
+			PublicURL:      n.PublicHint,
+			ReconnectCount: reconnCount,
 		})
 	}
 	cb.EmitLog("system", fmt.Sprintf("启动 Cloudflare Zero Trust Tunnel (protocol=%s, PID %d)", cfg.CFProtocol, inst.cmd.Process.Pid))
@@ -530,6 +685,9 @@ func (p *CFProvider) startZeroTrust(cfg config.Config, cb ProviderCallbacks) err
 					p.mu.Lock()
 					p.restartCount = 0 // reset backoff counter once healthy
 					p.mu.Unlock()
+					if cb.UpdateTunnelMeta != nil {
+						cb.UpdateTunnelMeta(cfg.CFProtocol, false, 0)
+					}
 					for _, n := range nodes {
 						cb.UpdateNode(NodeStatus{
 							NodeID:    n.ID,
@@ -623,6 +781,8 @@ func (p *CFProvider) Stop() error {
 	}
 	insts := append([]*cfInstance(nil), p.instances...)
 	p.instances = nil
+	p.runningNodes = make(map[string]config.LocalNode)
+	p.nodeRestarts = make(map[string]int)
 	p.mu.Unlock()
 
 	for _, inst := range insts {
