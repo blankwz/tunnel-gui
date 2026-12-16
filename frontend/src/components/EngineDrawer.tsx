@@ -107,8 +107,14 @@ export default function EngineDrawer({
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-slate-950/60 backdrop-blur-[2px]">
-      <div className="w-full max-w-md h-full bg-slate-900 border-l border-slate-800 shadow-2xl flex flex-col">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-40 flex justify-end bg-slate-950/60 backdrop-blur-[2px]"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-md h-full bg-slate-900 border-l border-slate-800 shadow-2xl flex flex-col"
+      >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
           <div>

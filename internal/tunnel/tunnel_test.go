@@ -42,6 +42,18 @@ func TestBuildMultiFRPConfigs(t *testing.T) {
 	if len(tcpProxies) != 2 || tcpBindings[0].publicURL != "http://1.2.3.4:18787" {
 		t.Fatalf("unexpected TCP binding[0]: %+v", tcpBindings[0])
 	}
+
+	// Test WSS auto-routing to ServerAddr:443 with TLS.ServerName=BaseDomain (Caddy /~!frp)
+	cfg.Provider = config.ProviderFRPHTTPS
+	cfg.Protocol = config.ProtocolWSS
+	cfg.ServerPort = config.DefaultServerPort
+	wssCommon, _, _, err := BuildMultiFRPConfigs(cfg, cfg.EnabledNodes(), true)
+	if err != nil {
+		t.Fatalf("BuildMultiFRPConfigs WSS failed: %v", err)
+	}
+	if wssCommon.ServerAddr != "1.2.3.4" || wssCommon.ServerPort != 443 || wssCommon.Transport.TLS.ServerName != "t.example.com" {
+		t.Fatalf("expected WSS to dial 1.2.3.4:443 (SNI=t.example.com), got %s:%d (SNI=%s)", wssCommon.ServerAddr, wssCommon.ServerPort, wssCommon.Transport.TLS.ServerName)
+	}
 }
 
 func TestCFArgsAndTokenNormalization(t *testing.T) {
@@ -74,6 +86,11 @@ func TestDiagnosticsSegments(t *testing.T) {
 	h3 := DiagnoseCFError("unable to reach the origin service: connection refused")
 	if h3 == nil || h3.Segment != SegmentLocal {
 		t.Fatalf("expected local segment hint, got %+v", h3)
+	}
+	// Protocol-aware FRP diagnosis: WSS failure must recommend switch_tcp, never switch_wss
+	hWSS := DiagnoseFRPError("connect to server error: websocket: bad handshake", config.ProtocolWSS)
+	if hWSS == nil || hWSS.QuickFix != "switch_tcp" {
+		t.Fatalf("expected switch_tcp for WSS error, got %+v", hWSS)
 	}
 }
 

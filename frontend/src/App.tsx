@@ -227,50 +227,68 @@ export default function App() {
     }
   };
 
+  const getQuickFixLabel = (quickFix?: string): string => {
+    switch (quickFix) {
+      case 'ignore_precheck':
+        return '跳过预检并启动';
+      case 'switch_cf_http2':
+        return '切为 HTTP/2 并重连';
+      case 'switch_cf_zt':
+        return '切换 Zero Trust';
+      case 'enable_no_tls_verify':
+        return '跳过 TLS 校验并重连';
+      case 'switch_tcp':
+        return '切回 TCP 并重连';
+      case 'switch_wss':
+        return config.protocol === 'wss' ? '切回 TCP 并重连' : '切换 WSS (443) 并重连';
+      case 'open_engine_config':
+        return '去配置引擎';
+      default:
+        return '一键修复';
+    }
+  };
+
   const handleQuickFix = async (hint: ErrorHint) => {
     setActionError('');
+    const restartWith = async (next: AppConfig) => {
+      persistConfig(next);
+      try {
+        await backend.stopTunnel();
+        const st = await backend.startTunnel(next);
+        setStatus(st);
+      } catch (err) {
+        setActionError(String(err));
+      }
+    };
+
     switch (hint.quickFix) {
-      case 'ignore_precheck': {
-        const next = { ...config, precheckLocalPort: false };
-        persistConfig(next);
-        try {
-          const st = await backend.startTunnel(next);
-          setStatus(st);
-        } catch (err) {
-          setActionError(String(err));
+      case 'ignore_precheck':
+        await restartWith({ ...config, precheckLocalPort: false });
+        break;
+      case 'switch_cf_http2':
+        await restartWith({ ...config, cfProtocol: 'http2' });
+        break;
+      case 'switch_cf_zt':
+        persistConfig({ ...config, provider: 'cf-zt' });
+        setEngineDrawerOpen(true);
+        break;
+      case 'enable_no_tls_verify':
+        await restartWith({ ...config, cfNoTlsVerify: true });
+        break;
+      case 'switch_tcp':
+        await restartWith({ ...config, protocol: 'tcp' });
+        break;
+      case 'switch_wss':
+        // Smart guard: never suggest WSS again if already on WSS or without a baseDomain
+        if (config.protocol === 'wss' || !config.baseDomain) {
+          await restartWith({ ...config, protocol: 'tcp' });
+        } else {
+          await restartWith({ ...config, protocol: 'wss' });
         }
         break;
-      }
-      case 'switch_cf_http2': {
-        const next: AppConfig = { ...config, cfProtocol: 'http2' };
-        persistConfig(next);
-        break;
-      }
-      case 'switch_cf_zt': {
-        const next: AppConfig = { ...config, provider: 'cf-zt' };
-        persistConfig(next);
+      case 'open_engine_config':
         setEngineDrawerOpen(true);
         break;
-      }
-      case 'enable_no_tls_verify': {
-        const next: AppConfig = { ...config, cfNoTlsVerify: true };
-        persistConfig(next);
-        break;
-      }
-      case 'switch_tcp': {
-        const next: AppConfig = { ...config, protocol: 'tcp' };
-        persistConfig(next);
-        break;
-      }
-      case 'switch_wss': {
-        const next: AppConfig = { ...config, protocol: 'wss' };
-        persistConfig(next);
-        break;
-      }
-      case 'open_engine_config': {
-        setEngineDrawerOpen(true);
-        break;
-      }
       default:
         break;
     }
@@ -399,7 +417,7 @@ export default function App() {
                   onClick={() => handleQuickFix(activeHint)}
                   className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-xs font-semibold transition"
                 >
-                  一键修复
+                  {getQuickFixLabel(activeHint.quickFix)}
                 </button>
               )}
               <button

@@ -38,6 +38,19 @@ export default function AdvancedDrawer({
   if (!open) return null;
 
   const isCF = config.provider === 'cf-quick' || config.provider === 'cf-zt';
+  const isFRPTCP = config.provider === 'frp-tcp';
+  const frpProtos: FRPProtocol[] = isFRPTCP ? ['tcp', 'quic'] : ['tcp', 'wss', 'quic'];
+
+  const activeProtoTip = (() => {
+    if (isCF) {
+      if (config.cfProtocol === 'http2') return 'HTTP/2 走 TCP 443，穿透防火墙/代理最稳（默认推荐）。';
+      if (config.cfProtocol === 'quic') return 'QUIC 走 UDP 7844，适合海外直连低延迟；若连续超时将自动降级为 HTTP/2。';
+      return 'AUTO 优先尝试 QUIC，失败时回退（国内建议直接选 HTTP/2）。';
+    }
+    if (config.protocol === 'tcp') return 'TCP 默认首选，延迟最低且自动绕过本机 VPN 代理直连 VPS（需放行 TCP 7000）。';
+    if (config.protocol === 'quic') return 'QUIC 走 UDP 7000，跨国弱网抗丢包更强（需云安全组放行 UDP 7000，部分代理可能拦截 UDP）。';
+    return 'WSS 走基础域名 443/HTTPS 经 Caddy 转发，适合 7000 端口被封的公司内网（需已解析主域名 A 记录到 VPS 且放行 TCP 443）。';
+  })();
 
   const handleCopyLogs = async () => {
     const text = logs.map((l) => `[${l.timestamp}] [${l.stream}] ${l.line}`).join('\n');
@@ -47,8 +60,14 @@ export default function AdvancedDrawer({
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-slate-950/60 backdrop-blur-[2px]">
-      <div className="w-full max-w-md h-full bg-slate-900 border-l border-slate-800 shadow-2xl flex flex-col">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-40 flex justify-end bg-slate-950/60 backdrop-blur-[2px]"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-md h-full bg-slate-900 border-l border-slate-800 shadow-2xl flex flex-col"
+      >
         {/* Header + Tabs */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800">
           <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800">
@@ -111,26 +130,31 @@ export default function AdvancedDrawer({
                       </button>
                     ))}
                   </div>
-                  <div className="text-[11px] text-slate-400">
-                    HTTP/2 走 TCP 443，避免 UDP/QUIC 丢包超时；若选 QUIC/Auto 连续超时将自动降级为 HTTP/2。
+                  <div className="text-[11px] text-slate-400 leading-relaxed">
+                    {activeProtoTip} 切换后需重启隧道生效。
                   </div>
                 </div>
               ) : (
-                <div className="grid grid-cols-3 gap-2">
-                  {(['tcp', 'quic', 'wss'] as FRPProtocol[]).map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      onClick={() => onChangeConfig({ ...config, protocol: p })}
-                      className={`py-1.5 rounded-lg border text-xs uppercase transition ${
-                        config.protocol === p
-                          ? 'bg-sky-500/20 border-sky-400/60 text-sky-200 font-medium'
-                          : 'bg-slate-900 border-slate-800 text-slate-400'
-                      }`}
-                    >
-                      {p}
-                    </button>
-                  ))}
+                <div className="space-y-2">
+                  <div className={`grid gap-2 ${frpProtos.length === 2 ? 'grid-cols-2' : 'grid-cols-3'}`}>
+                    {frpProtos.map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() => onChangeConfig({ ...config, protocol: p })}
+                        className={`py-1.5 rounded-lg border text-xs uppercase transition ${
+                          config.protocol === p
+                            ? 'bg-sky-500/20 border-sky-400/60 text-sky-200 font-medium'
+                            : 'bg-slate-900 border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        {p === 'tcp' ? 'TCP (推荐)' : p === 'wss' ? 'WSS (443)' : 'QUIC (UDP)'}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="text-[11px] text-slate-400 leading-relaxed">
+                    {activeProtoTip} 切换后需重启隧道生效。
+                  </div>
                 </div>
               )}
             </div>

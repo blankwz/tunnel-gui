@@ -1,10 +1,18 @@
 package tunnel
 
-import "strings"
+import (
+	"strings"
 
-// DiagnoseFRPError inspects an frpc log/error line and returns a structured ErrorHint.
-func DiagnoseFRPError(line string) *ErrorHint {
+	"tunnel-gui/internal/config"
+)
+
+// DiagnoseFRPError inspects an frpc log/error line and returns a structured, protocol-aware ErrorHint.
+func DiagnoseFRPError(line string, currentProto ...string) *ErrorHint {
 	lower := strings.ToLower(line)
+	proto := config.ProtocolTCP
+	if len(currentProto) > 0 && currentProto[0] != "" {
+		proto = strings.ToLower(currentProto[0])
+	}
 
 	// 1. Invalid / mismatched frps auth token
 	if strings.Contains(lower, "token in login doesn't match") ||
@@ -57,18 +65,40 @@ func DiagnoseFRPError(line string) *ErrorHint {
 		}
 	}
 
-	// 5. VPS unreachable / DNS failure / port 7000 closed
+	// 5. VPS unreachable / DNS failure / port closed / WSS handshake error
 	if strings.Contains(lower, "no such host") ||
 		strings.Contains(lower, "connect to server error") ||
 		strings.Contains(lower, "connection refused") ||
 		strings.Contains(lower, "connectex:") ||
 		strings.Contains(lower, "i/o timeout") ||
-		strings.Contains(lower, "dial tcp") {
+		strings.Contains(lower, "dial tcp") ||
+		strings.Contains(lower, "bad handshake") ||
+		strings.Contains(lower, "websocket") ||
+		strings.Contains(lower, "eof") ||
+		strings.Contains(lower, "tls:") {
+		if proto == config.ProtocolWSS {
+			return &ErrorHint{
+				Code:     "wss_unreachable",
+				Segment:  SegmentTunnel,
+				Title:    "WSS (443) 连接 VPS 失败",
+				Detail:   "请确认基础域名主记录（非仅泛域名 *）已解析到 VPS 且 Caddy 443 正常签发证书；若 7000 端口可用，建议一键切回 TCP 模式。",
+				QuickFix: "switch_tcp",
+			}
+		}
+		if proto == config.ProtocolQUIC {
+			return &ErrorHint{
+				Code:     "quic_blocked",
+				Segment:  SegmentTunnel,
+				Title:    "QUIC (UDP 7000) 连接 VPS 失败",
+				Detail:   "请确认云安全组已放行 UDP 7000 且本地网络未拦截 UDP 流量；建议一键切回更稳的 TCP 模式。",
+				QuickFix: "switch_tcp",
+			}
+		}
 		return &ErrorHint{
 			Code:     "vps_unreachable",
 			Segment:  SegmentTunnel,
-			Title:    "无法连接到 VPS 服务端",
-			Detail:   "请检查 VPS 地址与端口（默认 7000）是否正确，以及云安全组是否放行 TCP 7000；若仅放行 443，可尝试切换为 wss 协议。",
+			Title:    "无法连接到 VPS 服务端 (TCP)",
+			Detail:   "请检查 VPS 地址与端口（默认 7000）是否正确，以及云安全组是否放行 TCP 7000；若仅放行 443 且已解析主域名，可尝试切换为 WSS 协议。",
 			QuickFix: "switch_wss",
 		}
 	}

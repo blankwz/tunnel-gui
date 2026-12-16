@@ -74,6 +74,9 @@ func (p *FRPProvider) Start(cfg config.Config, cb ProviderCallbacks) error {
 		if !cfg.IsVPSTCPConfigured() {
 			return errors.New("请先点击中间「隧道节点」配置 VPS 地址和 Token")
 		}
+		if cfg.Protocol == config.ProtocolWSS {
+			return errors.New("WSS 协议依赖基础域名与 Caddy 443 HTTPS，无域名直连模式请使用 TCP 或 QUIC")
+		}
 	}
 
 	nodes := cfg.EnabledNodes()
@@ -149,7 +152,7 @@ func (p *FRPProvider) Start(cfg config.Config, cb ProviderCallbacks) error {
 	var hintMu sync.Mutex
 	p.unhookLog = registerFrpLogSink(func(line string) {
 		cb.EmitLog("frpc", line)
-		if h := DiagnoseFRPError(line); h != nil {
+		if h := DiagnoseFRPError(line, cfg.Protocol); h != nil {
 			hintMu.Lock()
 			changed := lastHint == nil || lastHint.Code != h.Code
 			lastHint = h
@@ -172,7 +175,7 @@ func (p *FRPProvider) Start(cfg config.Config, cb ProviderCallbacks) error {
 	}
 	cb.EmitLog("system", fmt.Sprintf(
 		"正在连接 VPS %s:%d (mode=%s, protocol=%s, nodes=%d, token=***)",
-		cfg.ServerAddr, cfg.ServerPort, p.providerID, cfg.Protocol, len(bindings),
+		commonCfg.ServerAddr, commonCfg.ServerPort, p.providerID, cfg.Protocol, len(bindings),
 	))
 
 	runErrCh := make(chan error, 1)
@@ -377,7 +380,7 @@ loop:
 						if errMsg == "" {
 							errMsg = "代理注册失败"
 						}
-						hint := DiagnoseFRPError(errMsg)
+						hint := DiagnoseFRPError(errMsg, p.activeCfg.Protocol)
 						cb.UpdateNode(NodeStatus{
 							NodeID:    b.nodeID,
 							State:     StateError,
@@ -435,7 +438,7 @@ loop:
 		h := *lastHint
 		hintMu.Unlock()
 		if h == nil {
-			h = DiagnoseFRPError(errMsg)
+			h = DiagnoseFRPError(errMsg, p.activeCfg.Protocol)
 		}
 		for _, b := range finalBindings {
 			if !b.failed {
@@ -495,9 +498,24 @@ func BuildMultiFRPConfigs(cfg config.Config, nodes []config.LocalNode, isHTTPS b
 	}
 	tlsEnable := transportProto != config.ProtocolWSS
 
+	// WSS tunnels through Caddy on HTTPS :443 at BaseDomain (/~!frp),
+	// whereas TCP/QUIC connect directly to frps on ServerAddr:ServerPort (default 7000).
+	// Keep cfg.ServerAddr (often a real VPS IP) so we avoid local Fake-IP TUN DNS hijacking,
+	// while passing BaseDomain via TLS.ServerName for TLS SNI and WebSocket Host header.
+	serverAddr := cfg.ServerAddr
+	serverPort := cfg.ServerPort
+	if transportProto == config.ProtocolWSS {
+		if serverAddr == "" && cfg.BaseDomain != "" {
+			serverAddr = cfg.BaseDomain
+		}
+		if serverPort == config.DefaultServerPort || serverPort <= 0 {
+			serverPort = 443
+		}
+	}
+
 	common := &v1.ClientCommonConfig{
-		ServerAddr:    cfg.ServerAddr,
-		ServerPort:    cfg.ServerPort,
+		ServerAddr:    serverAddr,
+		ServerPort:    serverPort,
 		LoginFailExit: lo.ToPtr(true),
 		Auth: v1.AuthClientConfig{
 			Method: v1.AuthMethodToken,

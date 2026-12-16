@@ -12,6 +12,7 @@ import (
 	frpclient "github.com/fatedier/frp/client"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/transport"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 	fmux "github.com/hashicorp/yamux"
 	"github.com/samber/lo"
 
@@ -30,7 +31,7 @@ type directTCPConnector struct {
 
 func newSmartConnector(ctx context.Context, cfg *v1.ClientCommonConfig) frpclient.Connector {
 	if cfg != nil &&
-		cfg.Transport.Protocol == "tcp" &&
+		(cfg.Transport.Protocol == "tcp" || cfg.Transport.Protocol == "wss") &&
 		lo.FromPtr(cfg.Transport.TCPMux) &&
 		!netutil.IsLoopbackHost(cfg.ServerAddr) &&
 		netutil.HasActiveTUN() {
@@ -52,11 +53,13 @@ func (c *directTCPConnector) Open() error {
 	}
 
 	conn := rawConn
-	if lo.FromPtr(c.cfg.Transport.TLS.Enable) {
-		sn := c.cfg.Transport.TLS.ServerName
-		if sn == "" {
-			sn = c.cfg.ServerAddr
-		}
+	isWSS := c.cfg.Transport.Protocol == "wss"
+	tlsEnable := lo.FromPtr(c.cfg.Transport.TLS.Enable) || isWSS
+	sn := c.cfg.Transport.TLS.ServerName
+	if sn == "" {
+		sn = c.cfg.ServerAddr
+	}
+	if tlsEnable {
 		tlsCfg, err := transport.NewClientTLSConfig(
 			c.cfg.Transport.TLS.CertFile,
 			c.cfg.Transport.TLS.KeyFile,
@@ -67,12 +70,24 @@ func (c *directTCPConnector) Open() error {
 			_ = rawConn.Close()
 			return err
 		}
+		if isWSS {
+			// Caddy WebSocket upgrade requires HTTP/1.1 over TLS
+			tlsCfg.NextProtos = []string{"http/1.1"}
+		}
 		tlsConn := tls.Client(rawConn, tlsCfg)
 		if err := tlsConn.HandshakeContext(c.ctx); err != nil {
 			_ = rawConn.Close()
 			return err
 		}
 		conn = tlsConn
+	}
+	if isWSS {
+		_, wsConn, err := netpkg.DialHookWebsocket("tcp", sn)(c.ctx, conn, addr)
+		if err != nil {
+			_ = conn.Close()
+			return err
+		}
+		conn = wsConn
 	}
 
 	fmuxCfg := fmux.DefaultConfig()
