@@ -43,10 +43,10 @@ cd frontend && npm install && npm run build && cd ..
 # 2. 运行全部 Go 单元测试与端到端集成测试
 go test -v ./...
 
-# 3. 编译 macOS 可执行文件
-CGO_LDFLAGS="-framework UniformTypeIdentifiers" go build -tags "desktop,production" -ldflags "-w -s" -o build/bin/tunnel-gui-darwin .
+# 3. 打包正式 macOS .app 应用包与 .dmg 安装镜象（带图标、无终端黑框）
+./scripts/package-mac.sh 1.0.0
 
-# 4. 交叉编译 Windows 单文件 .exe（无需 CGO）
+# 4. 交叉编译 Windows 单文件 .exe（无需 CGO、无黑框）
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags "desktop,production" -ldflags "-w -s -H windowsgui" -o build/bin/tunnel-gui.exe .
 ```
 
