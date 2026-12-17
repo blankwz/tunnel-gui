@@ -31,6 +31,7 @@
   - FRP 显式开启长连接心跳保活（15s / 45s），内置分段错误诊断与一键修复。
   - Windows 下零黑框（`CREATE_NO_WINDOW`）+ Job Object 进程守卫防残留 + 零 CGO 系统托盘与开机自启。
 - **可插拔引擎架构**：Go 后端通过统一 `tunnel.Provider` 与 `tunnel.NodeController` 接口纳管引擎，方便后续扩展 SSH 反向隧道、Tailscale Funnel 等。
+- **CLI / Local Sidecar 边车模式 + `<iframe>` 嵌入式融合**：同一二进制支持 `tunnel-gui serve --port 0`（REST API + SSE + 内嵌完整设置页，支持 `--data-dir` 配置隔离、`--parent-pid` 级联清理与 `postMessage` 双向联动）及 `tunnel-gui start --json` 前台 CLI 模式，方便其他项目指定路径即可快速融合。详见 [**融合接入指南 & 一键 AI 接入提示词（docs/INTEGRATION.md）**](./docs/INTEGRATION.md)。
 
 ---
 

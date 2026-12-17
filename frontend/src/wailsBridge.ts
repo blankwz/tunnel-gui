@@ -1,7 +1,6 @@
 import {
   AppConfig,
   BinaryStatus,
-  DEFAULT_CONFIG,
   LocalNode,
   LocalTargetStatus,
   LogEntry,
@@ -71,247 +70,269 @@ function getRuntime(): WailsRuntimeAPI | null {
   return window.runtime ?? null;
 }
 
-let mockConfig: AppConfig = { ...DEFAULT_CONFIG };
-let mockStatus: TunnelStatus = {
-  state: 'stopped',
-  provider: 'cf-quick',
-  publicUrl: '',
-  startedAt: 0,
-  error: '',
-  errorHint: null,
-  tunnels: {},
-  nodes: {},
-};
+// --- Sidecar / Embed (HTTP + SSE) Runtime Bootstrap ---
+
+let sessionToken = '';
+let apiBaseOverride = '';
+let embedFlag = false;
+
+(function initEmbedParams() {
+  if (typeof window === 'undefined') return;
+  try {
+    const url = new URL(window.location.href);
+    const tok = url.searchParams.get('token');
+    if (tok) {
+      sessionToken = tok;
+      url.searchParams.delete('token');
+      // Remove token from address bar immediately while preserving other query params (e.g. embed=1)
+      window.history.replaceState({}, '', url.toString());
+    }
+    const base = url.searchParams.get('apiBase');
+    if (base) {
+      apiBaseOverride = base.replace(/\/+$/, '');
+    }
+    embedFlag = url.searchParams.get('embed') === '1' || window.self !== window.top;
+  } catch {
+    // ignore URL parse errors in non-browser contexts
+  }
+})();
+
+function apiURL(path: string): string {
+  const base = apiBaseOverride || '/api/v1';
+  return `${base}${path}`;
+}
+
+async function apiRequest<T>(
+  path: string,
+  options: { method?: string; body?: unknown } = {},
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (sessionToken) {
+    headers['Authorization'] = `Bearer ${sessionToken}`;
+  }
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const resp = await fetch(apiURL(path), {
+    method: options.method ?? 'GET',
+    headers,
+    credentials: 'include',
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+
+  const text = await resp.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = text;
+    }
+  }
+
+  if (!resp.ok) {
+    const errMsg =
+      typeof parsed === 'object' && parsed !== null && 'error' in parsed
+        ? String((parsed as { error: unknown }).error)
+        : `请求失败 (HTTP ${resp.status})`;
+    throw new Error(errMsg);
+  }
+  return parsed as T;
+}
+
+// Shared SSE EventSource client for HTTP Sidecar mode
+const SSE_EVENT_NAMES = [
+  'tunnel:status',
+  'tunnel:log',
+  'tunnel:url',
+  'config:updated',
+  'downloader:progress',
+  'vps:state',
+  'vps:log',
+] as const;
+
+type EventCallback = (payload: unknown) => void;
+const sseListeners = new Map<string, Set<EventCallback>>();
+let sseSource: EventSource | null = null;
+
+function notifyParentHost(eventName: string, data: unknown) {
+  if (typeof window === 'undefined' || window.parent === window) return;
+  if (eventName === 'tunnel:status' || eventName === 'tunnel:url' || eventName === 'config:updated') {
+    try {
+      window.parent.postMessage({ source: 'tunnel-gui', event: eventName, data }, '*');
+    } catch {
+      // ignore cross-origin postMessage errors
+    }
+  }
+}
+
+function ensureSSEConnected() {
+  if (sseSource || typeof EventSource === 'undefined') return;
+  const qs = sessionToken ? `?token=${encodeURIComponent(sessionToken)}` : '';
+  const es = new EventSource(apiURL(`/events${qs}`), { withCredentials: true });
+  for (const evName of SSE_EVENT_NAMES) {
+    es.addEventListener(evName, (ev: MessageEvent) => {
+      let data: unknown = ev.data;
+      try {
+        data = JSON.parse(ev.data);
+      } catch {
+        // keep raw string
+      }
+      const set = sseListeners.get(evName);
+      if (set) {
+        set.forEach((cb) => cb(data));
+      }
+      notifyParentHost(evName, data);
+    });
+  }
+  sseSource = es;
+}
+
+// Allow host page to query status or trigger start/stop via window.postMessage
+if (typeof window !== 'undefined' && !getApp()) {
+  window.addEventListener('message', async (ev: MessageEvent) => {
+    const msg = ev.data;
+    if (!msg || typeof msg !== 'object' || msg.target !== 'tunnel-gui') return;
+    try {
+      if (msg.action === 'getStatus') {
+        const st = await apiRequest<TunnelStatus>('/status');
+        notifyParentHost('tunnel:status', st);
+      } else if (msg.action === 'start') {
+        const st = await apiRequest<TunnelStatus>('/tunnels/start', { method: 'POST', body: msg.config });
+        notifyParentHost('tunnel:status', st);
+      } else if (msg.action === 'stop') {
+        const st = await apiRequest<TunnelStatus>('/tunnels/stop', { method: 'POST' });
+        notifyParentHost('tunnel:status', st);
+      }
+    } catch (err) {
+      notifyParentHost('tunnel:error', String(err));
+    }
+  });
+}
 
 export const backend = {
   isWails(): boolean {
     return getApp() !== null;
   },
 
+  isEmbedMode(): boolean {
+    return !this.isWails() && embedFlag;
+  },
+
   async getConfig(): Promise<AppConfig> {
     const app = getApp();
     if (app) return app.GetConfig();
-    return { ...mockConfig };
+    return apiRequest<AppConfig>('/config');
   },
 
   async saveConfig(cfg: AppConfig): Promise<AppConfig> {
     const app = getApp();
     if (app) return app.SaveConfig(cfg);
-    mockConfig = { ...cfg };
-    return mockConfig;
+    return apiRequest<AppConfig>('/config', { method: 'PUT', body: cfg });
   },
 
   async getCFBinaryStatus(): Promise<BinaryStatus> {
     const app = getApp();
     if (app) return app.GetCFBinaryStatus();
-    return {
-      installed: true,
-      path: '/usr/local/bin/cloudflared',
-      version: '2025.2.0 (preview)',
-      source: 'PATH',
-      downloadDir: '~/Library/Caches/tunnel-gui/bin',
-    };
+    return apiRequest<BinaryStatus>('/cf/binary');
   },
 
   async downloadCloudflared(): Promise<BinaryStatus> {
     const app = getApp();
     if (app) return app.DownloadCloudflared();
-    return {
-      installed: true,
-      path: '/usr/local/bin/cloudflared',
-      version: '2025.2.0',
-      source: 'local',
-      downloadDir: '~/Library/Caches/tunnel-gui/bin',
-    };
+    return apiRequest<BinaryStatus>('/cf/download', { method: 'POST' });
   },
 
   async startTunnel(cfg: AppConfig): Promise<TunnelStatus> {
     const app = getApp();
     if (app) return app.StartTunnel(cfg);
-    mockConfig = { ...cfg };
-    const nodes: Record<string, TunnelStatus['nodes'][string]> = {};
-    for (const n of cfg.nodes) {
-      if (n.enabled) {
-        nodes[n.id] = {
-          nodeId: n.id,
-          state: 'running',
-          publicUrl:
-            cfg.provider === 'cf-quick'
-              ? `https://demo-${n.port}.trycloudflare.com`
-              : cfg.provider === 'frp-tcp'
-                ? `http://${cfg.serverAddr || '1.2.3.4'}:${n.remotePort || n.port}`
-                : `https://${n.subdomain || 'q-demo'}.${cfg.baseDomain || 'example.com'}`,
-        };
-      }
-    }
-    mockStatus = {
-      state: 'running',
-      provider: cfg.provider,
-      publicUrl: Object.values(nodes)[0]?.publicUrl ?? '',
-      startedAt: Date.now(),
-      error: '',
-      errorHint: null,
-      tunnels: Object.fromEntries(
-        cfg.tunnels.map((t) => [
-          t.id,
-          { tunnelId: t.id, provider: t.provider, state: 'running', startedAt: Date.now() },
-        ]),
-      ),
-      nodes,
-    };
-    return mockStatus;
+    return apiRequest<TunnelStatus>('/tunnels/start', { method: 'POST', body: cfg });
   },
 
   async stopTunnel(): Promise<TunnelStatus> {
     const app = getApp();
     if (app) return app.StopTunnel();
-    mockStatus = {
-      state: 'stopped',
-      provider: mockConfig.provider,
-      publicUrl: '',
-      startedAt: 0,
-      error: '',
-      errorHint: null,
-      tunnels: {},
-      nodes: {},
-    };
-    return mockStatus;
+    return apiRequest<TunnelStatus>('/tunnels/stop', { method: 'POST' });
   },
 
   async startTunnelByID(cfg: AppConfig, tunnelId: string): Promise<TunnelStatus> {
     const app = getApp();
     if (app) return app.StartTunnelByID(cfg, tunnelId);
-    const tun = cfg.tunnels.find((t) => t.id === tunnelId);
-    if (!tun) return mockStatus;
-    mockConfig = { ...cfg };
-    const nextNodes = { ...mockStatus.nodes };
-    for (const n of cfg.nodes) {
-      if (n.tunnelId === tunnelId && n.enabled) {
-        nextNodes[n.id] = {
-          nodeId: n.id,
-          state: 'running',
-          publicUrl:
-            tun.provider === 'cf-quick'
-              ? `https://demo-${n.port}.trycloudflare.com`
-              : `https://${n.subdomain || 'q-demo'}.${tun.baseDomain || 'example.com'}`,
-        };
-      }
-    }
-    mockStatus = {
-      ...mockStatus,
-      state: 'running',
-      startedAt: mockStatus.startedAt || Date.now(),
-      tunnels: {
-        ...mockStatus.tunnels,
-        [tunnelId]: { tunnelId, provider: tun.provider, state: 'running', startedAt: Date.now() },
-      },
-      nodes: nextNodes,
-    };
-    return mockStatus;
+    return apiRequest<TunnelStatus>(`/tunnels/${encodeURIComponent(tunnelId)}/start`, {
+      method: 'POST',
+      body: cfg,
+    });
   },
 
   async stopTunnelByID(tunnelId: string): Promise<TunnelStatus> {
     const app = getApp();
     if (app) return app.StopTunnelByID(tunnelId);
-    const nextTunnels = { ...mockStatus.tunnels };
-    nextTunnels[tunnelId] = {
-      tunnelId,
-      provider: nextTunnels[tunnelId]?.provider || 'cf-quick',
-      state: 'stopped',
-      startedAt: 0,
-    };
-    const anyRunning = Object.values(nextTunnels).some((t) => t.state === 'running');
-    mockStatus = {
-      ...mockStatus,
-      state: anyRunning ? 'running' : 'stopped',
-      tunnels: nextTunnels,
-    };
-    return mockStatus;
+    return apiRequest<TunnelStatus>(`/tunnels/${encodeURIComponent(tunnelId)}/stop`, {
+      method: 'POST',
+    });
   },
 
   async startNode(cfg: AppConfig, nodeId: string): Promise<TunnelStatus> {
     const app = getApp();
     if (app) return app.StartNode(cfg, nodeId);
-    const node = cfg.nodes.find((n) => n.id === nodeId);
-    if (!node) return mockStatus;
-    mockConfig = { ...cfg };
-    mockStatus = {
-      ...mockStatus,
-      state: 'running',
-      provider: cfg.provider,
-      startedAt: mockStatus.startedAt || Date.now(),
-      nodes: {
-        ...mockStatus.nodes,
-        [nodeId]: {
-          nodeId,
-          state: 'running',
-          publicUrl:
-            cfg.provider === 'cf-quick'
-              ? `https://demo-${node.port}.trycloudflare.com`
-              : `https://${node.subdomain || 'q-demo'}.${cfg.baseDomain || 'example.com'}`,
-        },
-      },
-    };
-    return mockStatus;
+    return apiRequest<TunnelStatus>(`/nodes/${encodeURIComponent(nodeId)}/start`, {
+      method: 'POST',
+      body: cfg,
+    });
   },
 
   async stopNode(nodeId: string): Promise<TunnelStatus> {
     const app = getApp();
     if (app) return app.StopNode(nodeId);
-    const nextNodes = { ...mockStatus.nodes };
-    nextNodes[nodeId] = { nodeId, state: 'stopped', publicUrl: '' };
-    const anyRunning = Object.values(nextNodes).some((n) => n.state === 'running');
-    mockStatus = {
-      ...mockStatus,
-      state: anyRunning ? 'running' : 'stopped',
-      startedAt: anyRunning ? mockStatus.startedAt : 0,
-      nodes: nextNodes,
-    };
-    return mockStatus;
+    return apiRequest<TunnelStatus>(`/nodes/${encodeURIComponent(nodeId)}/stop`, {
+      method: 'POST',
+    });
   },
 
   async getTunnelStatus(): Promise<TunnelStatus> {
     const app = getApp();
     if (app) return app.GetTunnelStatus();
-    return mockStatus;
+    return apiRequest<TunnelStatus>('/status');
   },
 
   async getLogs(): Promise<LogEntry[]> {
     const app = getApp();
     if (app) return app.GetLogs();
-    return [];
+    return apiRequest<LogEntry[]>('/logs');
   },
 
   async clearLogs(): Promise<void> {
     const app = getApp();
     if (app) return app.ClearLogs();
+    await apiRequest('/logs', { method: 'DELETE' });
   },
 
   async getLogFilePath(): Promise<string> {
     const app = getApp();
     if (app) return app.GetLogFilePath();
-    return '';
+    const res = await apiRequest<{ path: string }>('/logs/path');
+    return res.path ?? '';
   },
 
   async openLogDir(): Promise<void> {
     const app = getApp();
     if (app) return app.OpenLogDir();
+    await apiRequest('/logs/open-dir', { method: 'POST' });
   },
 
   async checkLocalTarget(host: string, port: number): Promise<LocalTargetStatus> {
     const app = getApp();
     if (app) return app.CheckLocalTarget(host, port);
-    return { host, port, reachable: true, latencyMs: 1, error: '' };
+    return apiRequest<LocalTargetStatus>('/probe/local', { method: 'POST', body: { host, port } });
   },
 
   async checkAllLocalTargets(nodes: LocalNode[]): Promise<Record<string, LocalTargetStatus>> {
     const app = getApp();
     if (app) return app.CheckAllLocalTargets(nodes);
-    const out: Record<string, LocalTargetStatus> = {};
-    for (const n of nodes) {
-      out[n.id] = { host: n.host, port: n.port, reachable: true, latencyMs: 1, error: '' };
-    }
-    return out;
+    return apiRequest<Record<string, LocalTargetStatus>>('/probe/local-batch', {
+      method: 'POST',
+      body: { nodes },
+    });
   },
 
   async testPublicEndpoint(
@@ -322,76 +343,63 @@ export const backend = {
   ): Promise<PublicProbeResult> {
     const app = getApp();
     if (app) return app.TestPublicEndpoint(publicUrl, provider, serverAddr, remotePort);
-    return { ok: true, statusCode: 200, latencyMs: 35, summary: '✓ 预览模拟公网可达 (35ms)' };
+    return apiRequest<PublicProbeResult>('/probe/public', {
+      method: 'POST',
+      body: { publicUrl, provider, serverAddr, remotePort },
+    });
   },
 
   async parseConnectionInput(raw: string): Promise<ParsedConnection> {
     const app = getApp();
     if (app) return app.ParseConnectionInput(raw);
-    throw new Error('仅在桌面端支持解析连接串');
+    return apiRequest<ParsedConnection>('/utils/parse-connection', { method: 'POST', body: { raw } });
   },
 
   async buildConnectionURI(cfg: AppConfig, includeSubdomain = false): Promise<string> {
     const app = getApp();
     if (app) return app.BuildConnectionURI(cfg, includeSubdomain);
-    return '';
+    const res = await apiRequest<{ uri: string }>('/utils/build-uri', {
+      method: 'POST',
+      body: { config: cfg, includeSubdomain },
+    });
+    return res.uri ?? '';
   },
 
   async generateRandomToken(): Promise<string> {
     const app = getApp();
     if (app) return app.GenerateRandomToken();
-    return 'demo0123456789abcdef0123456789ab';
+    const res = await apiRequest<{ token: string }>('/utils/random-token', { method: 'POST' });
+    return res.token ?? '';
   },
 
   async generateVPSInstallCommand(req: VPSInstallRequest): Promise<VPSInstallResult> {
     const app = getApp();
     if (app) return app.GenerateVPSInstallCommand(req);
-    throw new Error('仅在桌面端支持生成 VPS 安装命令');
+    return apiRequest<VPSInstallResult>('/vps/install-command', { method: 'POST', body: req });
   },
 
   async startVPSDeploy(req: VPSDeployRequest): Promise<VPSDeployState> {
     const app = getApp();
     if (app) return app.StartVPSDeploy(req);
-    throw new Error('仅在桌面端支持一键 SSH 部署');
+    return apiRequest<VPSDeployState>('/vps/deploy/start', { method: 'POST', body: req });
   },
 
   async cancelVPSDeploy(): Promise<void> {
     const app = getApp();
     if (app) return app.CancelVPSDeploy();
+    await apiRequest('/vps/deploy/cancel', { method: 'POST' });
   },
 
   async getVPSDeployState(): Promise<VPSDeployState> {
     const app = getApp();
     if (app) return app.GetVPSDeployState();
-    return {
-      seq: 0,
-      running: false,
-      completed: false,
-      success: false,
-      activeStepId: '',
-      steps: [],
-      error: '',
-      baseDomain: '',
-      serverAddr: '',
-      frpPort: 7000,
-      token: '',
-      connectionUri: '',
-      dnsReady: false,
-      dnsMessage: '',
-    };
+    return apiRequest<VPSDeployState>('/vps/deploy/state');
   },
 
   async testVPSConnection(cfg: AppConfig): Promise<VPSHealthResult> {
     const app = getApp();
     if (app) return app.TestVPSConnection(cfg);
-    return {
-      ok: true,
-      tcpReady: true,
-      authReady: true,
-      dnsReady: true,
-      summary: '预览模式模拟通过',
-      dnsMessage: 'preview',
-    };
+    return apiRequest<VPSHealthResult>('/vps/test', { method: 'POST', body: cfg });
   },
 
   async selectSSHKeyFile(): Promise<string> {
@@ -421,9 +429,21 @@ export const backend = {
 
   onEvent<T>(eventName: string, cb: (payload: T) => void): () => void {
     const rt = getRuntime();
-    if (!rt) return () => {};
-    return rt.EventsOn(eventName, (data: unknown) => {
-      cb(data as T);
-    });
+    if (rt) {
+      return rt.EventsOn(eventName, (data: unknown) => {
+        cb(data as T);
+      });
+    }
+    ensureSSEConnected();
+    let set = sseListeners.get(eventName);
+    if (!set) {
+      set = new Set();
+      sseListeners.set(eventName, set);
+    }
+    const wrapped: EventCallback = (payload) => cb(payload as T);
+    set.add(wrapped);
+    return () => {
+      set?.delete(wrapped);
+    };
   },
 };

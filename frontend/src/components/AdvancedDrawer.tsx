@@ -237,29 +237,31 @@ export default function AdvancedDrawer({
               )}
             </div>
 
-            <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-3.5 space-y-3">
-              <div className="font-medium text-slate-200">系统行为</div>
-              <label className="flex items-center justify-between gap-3 cursor-pointer">
-                <span className="text-slate-200">关闭窗口时最小化到系统托盘</span>
-                <input
-                  type="checkbox"
-                  checked={config.minimizeToTray}
-                  onChange={(e) =>
-                    onChangeConfig({ ...config, minimizeToTray: e.target.checked })
-                  }
-                  className="h-4 w-4 accent-sky-500"
-                />
-              </label>
-              <label className="flex items-center justify-between gap-3 cursor-pointer">
-                <span className="text-slate-200">开机自动启动（Windows）</span>
-                <input
-                  type="checkbox"
-                  checked={config.autoStart}
-                  onChange={(e) => onChangeConfig({ ...config, autoStart: e.target.checked })}
-                  className="h-4 w-4 accent-sky-500"
-                />
-              </label>
-            </div>
+            {!backend.isEmbedMode() && (
+              <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-3.5 space-y-3">
+                <div className="font-medium text-slate-200">系统行为</div>
+                <label className="flex items-center justify-between gap-3 cursor-pointer">
+                  <span className="text-slate-200">关闭窗口时最小化到系统托盘</span>
+                  <input
+                    type="checkbox"
+                    checked={config.minimizeToTray}
+                    onChange={(e) =>
+                      onChangeConfig({ ...config, minimizeToTray: e.target.checked })
+                    }
+                    className="h-4 w-4 accent-sky-500"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-3 cursor-pointer">
+                  <span className="text-slate-200">开机自动启动（Windows）</span>
+                  <input
+                    type="checkbox"
+                    checked={config.autoStart}
+                    onChange={(e) => onChangeConfig({ ...config, autoStart: e.target.checked })}
+                    className="h-4 w-4 accent-sky-500"
+                  />
+                </label>
+              </div>
+            )}
           </div>
         )}
 
